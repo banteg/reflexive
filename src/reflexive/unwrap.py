@@ -396,27 +396,56 @@ def implausible_instruction_ratio(code: bytes, length: int, address: int, image_
     return implausible / total if total else 1.0
 
 
+def jumps_to_import(
+    pe: pefile.PE, thunk_rva: int, dll: bytes, name: bytes, *, ordinal: int | None = None
+) -> bool:
+    section = pe.get_section_by_rva(thunk_rva)
+    if section is None or not section.IMAGE_SCN_MEM_EXECUTE:
+        return False
+    thunk = pe.get_data(thunk_rva, 6)
+    if len(thunk) != 6 or thunk[:2] != b"\xff\x25":
+        return False
+    slot = int.from_bytes(thunk[2:], "little")
+    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+    return any(
+        symbol.address == slot and (symbol.name == name or (ordinal is not None and symbol.ordinal == ordinal))
+        for library in getattr(pe, "DIRECTORY_ENTRY_IMPORT", ())
+        if library.dll.lower() == dll
+        for symbol in library.imports
+    )
+
+
 def is_vb6_entry_stub(pe: pefile.PE, entry: bytes) -> bool:
     # VB executables enter ThunRTMain with a VB5! project header. Data can
     # follow the call immediately, so decoding past it scores arbitrary bytes.
     if len(entry) < 10 or entry[0] != 0x68 or entry[5] != 0xE8:
         return False
-    header_rva = int.from_bytes(entry[1:5], "little") - pe.OPTIONAL_HEADER.ImageBase
-    displacement = int.from_bytes(entry[6:10], "little", signed=True)
-    thunk_rva = pe.OPTIONAL_HEADER.AddressOfEntryPoint + 10 + displacement
-    if pe.get_section_by_rva(header_rva) is None or pe.get_section_by_rva(thunk_rva) is None:
+    header = int.from_bytes(entry[1:5], "little") - pe.OPTIONAL_HEADER.ImageBase
+    thunk = pe.OPTIONAL_HEADER.AddressOfEntryPoint + 10 + int.from_bytes(entry[6:10], "little", signed=True)
+    return (pe.get_section_by_rva(header) is not None and pe.get_data(header, 4) == b"VB5!"
+            and jumps_to_import(pe, thunk, b"msvbvm60.dll", b"ThunRTMain", ordinal=100))
+
+
+def is_msvc_seh_entry(pe: pefile.PE, entry: bytes) -> bool:
+    # MSVC installs the previous FS:[0], exception handler, and scope table.
+    # Confirm the two scope callbacks and the imported handler in the PE.
+    if (len(entry) < 29 or not entry.startswith(bytes.fromhex("558bec6aff68")) or entry[10] != 0x68
+            or entry[15:29] != bytes.fromhex("64a1000000005064892500000000")):
         return False
-    thunk = pe.get_data(thunk_rva, 6)
-    if pe.get_data(header_rva, 4) != b"VB5!" or len(thunk) != 6 or thunk[:2] != b"\xff\x25":
+    base = pe.OPTIONAL_HEADER.ImageBase
+    scope_rva = int.from_bytes(entry[6:10], "little") - base
+    if pe.get_section_by_rva(scope_rva) is None:
         return False
-    slot = int.from_bytes(thunk[2:], "little")
-    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
-    return any(
-        symbol.address == slot and (symbol.name == b"ThunRTMain" or symbol.ordinal == 100)
-        for library in getattr(pe, "DIRECTORY_ENTRY_IMPORT", ())
-        if library.dll.lower() == b"msvbvm60.dll"
-        for symbol in library.imports
-    )
+    scope = pe.get_data(scope_rva, 12)
+    if len(scope) != 12 or scope[:4] != b"\xff" * 4:
+        return False
+    for callback in (scope[4:8], scope[8:12]):
+        rva = int.from_bytes(callback, "little") - base
+        section = pe.get_section_by_rva(rva)
+        if section is None or not section.IMAGE_SCN_MEM_EXECUTE or not section.get_data(rva, 1):
+            return False
+    thunk = int.from_bytes(entry[11:15], "little") - base
+    return jumps_to_import(pe, thunk, b"msvcrt.dll", b"_except_handler3")
 
 
 def is_packed_startup(pe: pefile.PE, entry: bytes) -> bool:
@@ -486,6 +515,8 @@ def native_entry_evidence(
         entry = code[:window]
         if is_vb6_entry_stub(pe, entry):
             return ratio, "vb6_entry"
+        if is_msvc_seh_entry(pe, entry):
+            return ratio, "msvc_seh_entry"
         if is_packed_startup(pe, entry):
             return ratio, "packed_entry"
         if has_startup_calls(pe, entry, entry_address):

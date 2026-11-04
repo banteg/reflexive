@@ -234,22 +234,31 @@ def test_failed_static_unwrap_does_not_create_destination(tmp_path: Path, monkey
     assert not (output_root / wrapper_root.name).exists()
 
 
-def test_vb6_entry_with_inline_data_verifies_header_and_runtime_import() -> None:
-    text_address = IMAGE_BASE + TEXT_RVA
-    code = bytearray(0x1000)
-    code[ENTRY_OFFSET:] = b"\xfa" * (len(code) - ENTRY_OFFSET)
-    # push <VB header>; call <jmp dword ptr [ThunRTMain IAT slot]>
-    struct.pack_into("<BI Bi", code, ENTRY_OFFSET, 0x68, text_address + 0x200, 0xE8, -(ENTRY_OFFSET + 10))
-    struct.pack_into("<2sI", code, 0, b"\xff\x25", text_address + 0x2a0)
-    code[0x200:0x204] = b"VB5!"
+def image_with_import_thunk(code: bytearray, dll: bytes, symbol: bytes | int) -> bytearray:
+    struct.pack_into("<2sI", code, 0, b"\xff\x25", IMAGE_BASE + TEXT_RVA + 0x2a0)
     code[0x240:0x2b0] = bytes(0x70)
     struct.pack_into("<IIIII", code, 0x240, TEXT_RVA + 0x280, 0, 0, TEXT_RVA + 0x270, TEXT_RVA + 0x2a0)
-    code[0x270:0x27d] = b"MSVBVM60.DLL\0"
+    code[0x270:0x270 + len(dll) + 1] = dll + b"\0"
+    if isinstance(symbol, int):
+        lookup = 0x80000000 | symbol
+    else:
+        lookup = TEXT_RVA + 0x2c0
+        code[0x2c0:0x2c3 + len(symbol)] = bytes(2) + symbol + b"\0"
     for offset in (0x280, 0x2a0):
-        struct.pack_into("<I", code, offset, 0x80000000 | 100)
+        struct.pack_into("<I", code, offset, lookup)
     image = bytearray(build_pe(code, ENTRY_OFFSET))
     # PE32 import directory (second data directory after the PE optional header fields).
     struct.pack_into("<II", image, 0x40 + 24 + 96 + 8, TEXT_RVA + 0x240, 40)
+    return image
+
+
+def test_vb6_entry_with_inline_data_verifies_header_and_runtime_import() -> None:
+    text_address = IMAGE_BASE + TEXT_RVA
+    code = bytearray(b"\xfa" * 0x1000)
+    # push <VB header>; call <jmp dword ptr [ThunRTMain IAT slot]>
+    struct.pack_into("<BIBi", code, ENTRY_OFFSET, 0x68, text_address + 0x200, 0xE8, -(ENTRY_OFFSET + 10))
+    code[0x200:0x204] = b"VB5!"
+    image = image_with_import_thunk(code, b"MSVBVM60.DLL", 100)
     start = TEXT_OFFSET + ENTRY_OFFSET
     length = len(code) - ENTRY_OFFSET
     assert MODULE.verify_native_entry_code(bytes(image), start, length) > MODULE.MAX_IMPLAUSIBLE_INSTRUCTION_RATIO
@@ -258,6 +267,24 @@ def test_vb6_entry_with_inline_data_verifies_header_and_runtime_import() -> None
         wrong[TEXT_OFFSET + offset] ^= 1
         with pytest.raises(RuntimeError, match="not plausible x86"):
             MODULE.verify_native_entry_code(bytes(wrong), start, length)
+
+
+def test_msvc_seh_entry_requires_scope_callbacks_and_imported_exception_handler() -> None:
+    address = IMAGE_BASE + TEXT_RVA
+    code = bytearray(b"\xfa" * 0x1000)
+    header = bytes.fromhex("558bec6aff68") + struct.pack("<I", address + 0x200)
+    header += b"\x68" + struct.pack("<I", address) + bytes.fromhex("64a1000000005064892500000000")
+    code[ENTRY_OFFSET:ENTRY_OFFSET + len(header)] = header
+    struct.pack_into("<III", code, 0x200, 0xffffffff, address + 16, address + 24)
+    image = image_with_import_thunk(code, b"MSVCRT.dll", b"_except_handler3")
+    start = TEXT_OFFSET + ENTRY_OFFSET
+    _, method = MODULE.native_entry_evidence(bytes(image), start, 512)
+    assert method == "msvc_seh_entry"
+    for offset in (ENTRY_OFFSET + 15, 0x200, 0x207, 0x20b, 0x270, 0x2c2):
+        wrong = image.copy()
+        wrong[TEXT_OFFSET + offset] ^= 0xff
+        with pytest.raises(RuntimeError, match="not plausible x86"):
+            MODULE.verify_native_entry_code(bytes(wrong), start, 512)
 
 
 def test_startup_calls_before_inline_data_must_resolve_to_separate_functions() -> None:
