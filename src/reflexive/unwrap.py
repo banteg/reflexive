@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import os
 import shutil
@@ -392,26 +393,115 @@ def implausible_instruction_ratio(code: bytes, length: int, address: int, image_
         if mnemonic in IMPLAUSIBLE_X86_MNEMONICS or branches_outside_image:
             implausible += 1
 
-    return implausible / total
+    return implausible / total if total else 1.0
 
 
-def verify_native_entry_code(child: bytes, code_start: int, code_length: int) -> float:
+def is_vb6_entry_stub(pe: pefile.PE, entry: bytes) -> bool:
+    # VB executables enter ThunRTMain with a VB5! project header. Data can
+    # follow the call immediately, so decoding past it scores arbitrary bytes.
+    if len(entry) < 10 or entry[0] != 0x68 or entry[5] != 0xE8:
+        return False
+    header_rva = int.from_bytes(entry[1:5], "little") - pe.OPTIONAL_HEADER.ImageBase
+    displacement = int.from_bytes(entry[6:10], "little", signed=True)
+    thunk_rva = pe.OPTIONAL_HEADER.AddressOfEntryPoint + 10 + displacement
+    if pe.get_section_by_rva(header_rva) is None or pe.get_section_by_rva(thunk_rva) is None:
+        return False
+    thunk = pe.get_data(thunk_rva, 6)
+    if pe.get_data(header_rva, 4) != b"VB5!" or len(thunk) != 6 or thunk[:2] != b"\xff\x25":
+        return False
+    slot = int.from_bytes(thunk[2:], "little")
+    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+    return any(
+        symbol.address == slot and (symbol.name == b"ThunRTMain" or symbol.ordinal == 100)
+        for library in getattr(pe, "DIRECTORY_ENTRY_IMPORT", ())
+        if library.dll.lower() == b"msvbvm60.dll"
+        for symbol in library.imports
+    )
+
+
+def is_packed_startup(pe: pefile.PE, entry: bytes) -> bool:
+    # These stubs transfer control over inline compressed data. Check both
+    # the recovered instructions and the structure they address.
+    if len(entry) >= 55 and entry.startswith(bytes.fromhex("558becb8fe779f11bbbaed6fab50e800000000582d")):
+        # Thinstall's call/pop obtains EIP, subtracts its own return RVA to
+        # recover the image base, then addresses the first self-modified block.
+        return (
+            int.from_bytes(entry[21:25], "little") == pe.OPTIONAL_HEADER.AddressOfEntryPoint + 19
+            and entry[45] == 0xBD
+            and int.from_bytes(entry[46:50], "little") == pe.OPTIONAL_HEADER.AddressOfEntryPoint + 88
+            and entry[50:55] == bytes.fromhex("03e8817500")
+        )
+    if len(entry) >= 12 and entry[0] == 0x68 and entry[5:12] == bytes.fromhex("e801000000c3c3"):
+        # push target; call ret; ret -> target starts an ASPack 2.x stub.
+        target = int.from_bytes(entry[1:5], "little") - pe.OPTIONAL_HEADER.ImageBase
+        section = pe.get_section_by_rva(target)
+        return bool(
+            section and section.IMAGE_SCN_MEM_EXECUTE
+            and pe.get_data(target, 14) == bytes.fromhex("60e803000000e9eb045d4555c3e8")
+        )
+    if len(entry) >= 95 and entry.startswith(bytes.fromhex("e80000000060e84f000000")) and entry[90] == 0xE8:
+        # call next; pushad; call over 79 bytes of inline data. The next call
+        # targets a loader with an embedded identifier after its instructions.
+        target = pe.OPTIONAL_HEADER.AddressOfEntryPoint + 95 + int.from_bytes(entry[91:95], "little", signed=True)
+        section = pe.get_section_by_rva(target)
+        return bool(section and section.IMAGE_SCN_MEM_EXECUTE and b"HEREISBOOTCODE" in pe.get_data(target, 128))
+    return False
+
+
+def has_startup_calls(pe: pefile.PE, code: bytes, address: int) -> bool:
+    # Delphi entry functions often end in a nonreturning runtime call with
+    # embedded strings immediately after it. Verify the actual startup path:
+    # multiple independent call displacements must resolve to executable code.
+    base = pe.OPTIONAL_HEADER.ImageBase
+    callees = set()
+    decoder = Cs(CS_ARCH_X86, CS_MODE_32)
+    for count, (_, size, mnemonic, operands) in enumerate(decoder.disasm_lite(code[:256], address), 1):
+        if mnemonic in IMPLAUSIBLE_X86_MNEMONICS or mnemonic in {"ret", "jmp", "int3"}:
+            break
+        if (mnemonic == "call" or mnemonic.startswith("j")) and operands.startswith("0x"):
+            target = int(operands, 16)
+            section = pe.get_section_by_rva(target - base)
+            if section is None or not section.IMAGE_SCN_MEM_EXECUTE or not section.get_data(target - base, 1):
+                break
+            if mnemonic == "call" and size == 5:
+                callees.add(target)
+        if count >= 16 and len(callees) >= 4:
+            return True
+    return False
+
+
+def native_entry_evidence(
+    child: bytes, code_start: int, code_length: int, *, reference_sha256: str | None = None
+) -> tuple[float, str]:
     pe = pefile.PE(data=child, fast_load=True)
     try:
         image_base = pe.OPTIONAL_HEADER.ImageBase
         entry_address = image_base + pe.OPTIONAL_HEADER.AddressOfEntryPoint
         image_range = range(image_base, image_base + pe.OPTIONAL_HEADER.SizeOfImage)
+        window = min(code_length, CODE_CHECK_WINDOW)
+        code = child[code_start : code_start + window + MAX_X86_INSTRUCTION_SIZE]
+        ratio = implausible_instruction_ratio(code, window, entry_address, image_range)
+        if ratio <= MAX_IMPLAUSIBLE_INSTRUCTION_RATIO:
+            return ratio, "linear_x86"
+        entry = code[:window]
+        if is_vb6_entry_stub(pe, entry):
+            return ratio, "vb6_entry"
+        if is_packed_startup(pe, entry):
+            return ratio, "packed_entry"
+        if has_startup_calls(pe, entry, entry_address):
+            return ratio, "startup_calls"
+        if reference_sha256 and hashlib.sha256(child).hexdigest() == reference_sha256:
+            return ratio, "reference_sha256"
     finally:
         pe.close()
+    raise RuntimeError(
+        f"decrypted entrypoint code is not plausible x86 ({ratio:.0%} implausible instructions); "
+        "the child payload was decrypted with the wrong key or region"
+    )
 
-    window = min(code_length, CODE_CHECK_WINDOW)
-    code = child[code_start : code_start + window + MAX_X86_INSTRUCTION_SIZE]
-    ratio = implausible_instruction_ratio(code, window, entry_address, image_range)
-    if ratio > MAX_IMPLAUSIBLE_INSTRUCTION_RATIO:
-        raise RuntimeError(
-            f"decrypted entrypoint code is not plausible x86 ({ratio:.0%} implausible instructions); "
-            "the child payload was decrypted with the wrong key or region"
-        )
+
+def verify_native_entry_code(child: bytes, code_start: int, code_length: int) -> float:
+    ratio, _ = native_entry_evidence(child, code_start, code_length)
     return ratio
 
 
@@ -690,7 +780,9 @@ def dotnet_encrypted_region(pe: pefile.PE) -> tuple[int, int]:
     return region_start, region_length
 
 
-def decrypt_empty_config_child(strategy: Strategy) -> tuple[bytes, dict[str, Any]]:
+def decrypt_empty_config_child(
+    strategy: Strategy, *, reference_sha256: str | None = None
+) -> tuple[bytes, dict[str, Any]]:
     assert strategy.child_payload is not None
     assert strategy.config_path is not None
     assert strategy.wrapper_binary is not None
@@ -705,8 +797,8 @@ def decrypt_empty_config_child(strategy: Strategy) -> tuple[bytes, dict[str, Any
     decrypted_region = decrypt_with_stream(bytes(child_bytes[region_start : region_start + region_length]), 0)
     child_bytes[region_start : region_start + region_length] = decrypted_region
     try:
-        code_check_ratio = verify_native_entry_code(
-            bytes(child_bytes), region_start - entry_skip, region_length + entry_skip
+        code_check_ratio, code_check_method = native_entry_evidence(
+            bytes(child_bytes), region_start - entry_skip, region_length + entry_skip, reference_sha256=reference_sha256
         )
     except RuntimeError as exc:
         raise RuntimeError(f"empty RAW_002 fallback failed for {strategy.child_payload}: {exc}") from exc
@@ -720,17 +812,20 @@ def decrypt_empty_config_child(strategy: Strategy) -> tuple[bytes, dict[str, Any
         "region_start": region_start,
         "region_length": region_length,
         "code_check_ratio": code_check_ratio,
+        "code_check_method": code_check_method,
         "config_fallback": "empty_raw_002_seed0_native",
     }
 
 
-def decrypt_static_child(wrapper_root: Path, strategy: Strategy) -> tuple[bytes, dict[str, Any]]:
+def decrypt_static_child(
+    wrapper_root: Path, strategy: Strategy, *, reference_sha256: str | None = None
+) -> tuple[bytes, dict[str, Any]]:
     assert strategy.child_payload is not None
     assert strategy.config_path is not None
     assert strategy.wrapper_binary is not None
 
     if strategy.config_path.stat().st_size == 0:
-        return decrypt_empty_config_child(strategy)
+        return decrypt_empty_config_child(strategy, reference_sha256=reference_sha256)
 
     seed_material = derive_seed_material(
         strategy.config_path,
@@ -758,10 +853,11 @@ def decrypt_static_child(wrapper_root: Path, strategy: Strategy) -> tuple[bytes,
     decrypted_region = decrypt_with_stream(bytes(child_bytes[region_start : region_start + region_length]), seed2)
     child_bytes[region_start : region_start + region_length] = decrypted_region
     code_check_ratio = None
+    code_check_method = None
     if not is_dotnet:
         try:
-            code_check_ratio = verify_native_entry_code(
-                bytes(child_bytes), region_start - entry_skip, region_length + entry_skip
+            code_check_ratio, code_check_method = native_entry_evidence(
+                bytes(child_bytes), region_start - entry_skip, region_length + entry_skip, reference_sha256=reference_sha256
             )
         except RuntimeError as exc:
             raise RuntimeError(f"static unwrap failed for {strategy.child_payload}: {exc}") from exc
@@ -776,6 +872,7 @@ def decrypt_static_child(wrapper_root: Path, strategy: Strategy) -> tuple[bytes,
         "region_start": region_start,
         "region_length": region_length,
         "code_check_ratio": code_check_ratio,
+        "code_check_method": code_check_method,
     }
 
 
@@ -801,6 +898,7 @@ def materialize_record(
     force: bool,
     *,
     skip_existing: bool = False,
+    reference_sha256: str | None = None,
 ) -> dict[str, Any]:
     relative_root = Path(record["root"])
     wrapper_root = extracted_root / relative_root
@@ -831,7 +929,9 @@ def materialize_record(
             raise RuntimeError(f"{destination_root} already exists; pass --force to replace it")
 
     # Decrypt before touching the destination so a failed unwrap never leaves a tree that looks finished.
-    static_child = decrypt_static_child(wrapper_root, strategy) if strategy.kind == "static" else None
+    static_child = None
+    if strategy.kind == "static":
+        static_child = decrypt_static_child(wrapper_root, strategy, reference_sha256=reference_sha256)
 
     if destination_root.exists():
         shutil.rmtree(destination_root)

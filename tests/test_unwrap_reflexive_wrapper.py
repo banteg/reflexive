@@ -232,3 +232,96 @@ def test_failed_static_unwrap_does_not_create_destination(tmp_path: Path, monkey
         MODULE.materialize_record(record, tmp_path, output_root, False)
 
     assert not (output_root / wrapper_root.name).exists()
+
+
+def test_vb6_entry_with_inline_data_verifies_header_and_runtime_import() -> None:
+    text_address = IMAGE_BASE + TEXT_RVA
+    code = bytearray(0x1000)
+    code[ENTRY_OFFSET:] = b"\xfa" * (len(code) - ENTRY_OFFSET)
+    # push <VB header>; call <jmp dword ptr [ThunRTMain IAT slot]>
+    struct.pack_into("<BI Bi", code, ENTRY_OFFSET, 0x68, text_address + 0x200, 0xE8, -(ENTRY_OFFSET + 10))
+    struct.pack_into("<2sI", code, 0, b"\xff\x25", text_address + 0x2a0)
+    code[0x200:0x204] = b"VB5!"
+    code[0x240:0x2b0] = bytes(0x70)
+    struct.pack_into("<IIIII", code, 0x240, TEXT_RVA + 0x280, 0, 0, TEXT_RVA + 0x270, TEXT_RVA + 0x2a0)
+    code[0x270:0x27d] = b"MSVBVM60.DLL\0"
+    for offset in (0x280, 0x2a0):
+        struct.pack_into("<I", code, offset, 0x80000000 | 100)
+    image = bytearray(build_pe(code, ENTRY_OFFSET))
+    # PE32 import directory (second data directory after the PE optional header fields).
+    struct.pack_into("<II", image, 0x40 + 24 + 96 + 8, TEXT_RVA + 0x240, 40)
+    start = TEXT_OFFSET + ENTRY_OFFSET
+    length = len(code) - ENTRY_OFFSET
+    assert MODULE.verify_native_entry_code(bytes(image), start, length) > MODULE.MAX_IMPLAUSIBLE_INSTRUCTION_RATIO
+    for offset in (0x200, 0x270, 0x280, ENTRY_OFFSET + 6):
+        wrong = image.copy()
+        wrong[TEXT_OFFSET + offset] ^= 1
+        with pytest.raises(RuntimeError, match="not plausible x86"):
+            MODULE.verify_native_entry_code(bytes(wrong), start, length)
+
+
+def test_startup_calls_before_inline_data_must_resolve_to_separate_functions() -> None:
+    # A startup function can call a nonreturning runtime routine, then store strings in .text.
+    # Four independently encoded call targets corroborate the startup path even if the suffix is data.
+    text_address = IMAGE_BASE + TEXT_RVA
+    entry = b"\x55\x8b\xec" + b"\x50\x58" * 6
+    targets = [0, 8, 16, 24]
+    def make_image(targets: list[int]) -> bytes:
+        body = bytearray(entry)
+        for target in targets:
+            next_offset = ENTRY_OFFSET + len(body) + 5
+            body.extend(b"\xe8" + struct.pack("<i", target - next_offset))
+        prefix = b"\xc3" * ENTRY_OFFSET
+        return build_pe(prefix + body + b"\xfa" * 1024, ENTRY_OFFSET)
+
+    start = TEXT_OFFSET + ENTRY_OFFSET
+    assert MODULE.verify_native_entry_code(make_image(targets), start, 1024) > MODULE.MAX_IMPLAUSIBLE_INSTRUCTION_RATIO
+    for invalid in ([0, 0, 0, 0], [0, 8, 16, -text_address]):
+        with pytest.raises(RuntimeError, match="not plausible x86"):
+            MODULE.verify_native_entry_code(make_image(invalid), start, 1024)
+
+
+@pytest.mark.parametrize("kind", ["aspack", "boot-code", "thinstall"])
+def test_packed_startup_validates_control_transfers_and_target(kind: str) -> None:
+    code = bytearray(b"\xfa" * 1024)
+    if kind == "aspack":
+        code[ENTRY_OFFSET:ENTRY_OFFSET + 12] = (
+            b"\x68" + struct.pack("<I", IMAGE_BASE + TEXT_RVA) + bytes.fromhex("e801000000c3c3")
+        )
+        code[:14] = bytes.fromhex("60e803000000e9eb045d4555c3e8")
+        mutations = [0, ENTRY_OFFSET + 5, ENTRY_OFFSET + 11]
+    elif kind == "boot-code":
+        code[ENTRY_OFFSET:ENTRY_OFFSET + 11] = bytes.fromhex("e80000000060e84f000000")
+        code[ENTRY_OFFSET + 90:ENTRY_OFFSET + 95] = b"\xe8" + struct.pack("<i", -(ENTRY_OFFSET + 95))
+        code[20:34] = b"HEREISBOOTCODE"
+        mutations = [20, ENTRY_OFFSET + 6, ENTRY_OFFSET + 90, ENTRY_OFFSET + 94]
+    else:
+        entry_rva = TEXT_RVA + ENTRY_OFFSET
+        code[ENTRY_OFFSET:ENTRY_OFFSET + 21] = bytes.fromhex("558becb8fe779f11bbbaed6fab50e800000000582d")
+        struct.pack_into("<I", code, ENTRY_OFFSET + 21, entry_rva + 19)
+        struct.pack_into("<BI", code, ENTRY_OFFSET + 45, 0xBD, entry_rva + 88)
+        code[ENTRY_OFFSET + 50:ENTRY_OFFSET + 55] = bytes.fromhex("03e8817500")
+        mutations = [ENTRY_OFFSET + index for index in (14, 21, 46, 54)]
+    start = TEXT_OFFSET + ENTRY_OFFSET
+    ratio, evidence = MODULE.native_entry_evidence(build_pe(code, ENTRY_OFFSET), start, 512)
+    assert evidence == "packed_entry" and ratio > MODULE.MAX_IMPLAUSIBLE_INSTRUCTION_RATIO
+    for offset in mutations:
+        wrong = code.copy()
+        wrong[offset] ^= 1
+        with pytest.raises(RuntimeError, match="not plausible x86"):
+            MODULE.verify_native_entry_code(build_pe(wrong, ENTRY_OFFSET), start, 512)
+
+
+def test_reference_requires_exact_entire_image_after_entry_checks_fail() -> None:
+    import hashlib
+
+    image = build_pe(b"\xfa" * 1024, ENTRY_OFFSET)
+    start = TEXT_OFFSET + ENTRY_OFFSET
+    reference = hashlib.sha256(image).hexdigest()
+    ratio, method = MODULE.native_entry_evidence(image, start, 128, reference_sha256=reference)
+    assert method == "reference_sha256" and ratio > MODULE.MAX_IMPLAUSIBLE_INSTRUCTION_RATIO
+    # An altered byte outside the scored entry window still invalidates the checksum.
+    with pytest.raises(RuntimeError, match="not plausible x86"):
+        MODULE.native_entry_evidence(image[:-1] + b"\0", start, 128, reference_sha256=reference)
+    with pytest.raises(RuntimeError, match="not plausible x86"):
+        MODULE.verify_native_entry_code(image, start, 128)
