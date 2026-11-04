@@ -421,38 +421,34 @@ def verify_receipt(job, source, destination, prior):
             raise ValueError(
                 "source installer SHA-256 differs from the pinned snapshot"
             )
-        if prior["status"] == "published":
+        published = prior["status"] == "published"
+        checks = []
+        if published:
             tree = destination / job["root"]
             for game in prior["outputs"]:
                 if file_digest(tree / game["rel_path"]) != game["sha256"]:
                     raise ValueError(f"game executable has changed: {game['rel_path']}")
-            expected = prior
-        else:
-            expected = prior.get("extracted", {})
-            if expected.get("status") != "published":
+            checks.append((tree, prior))
+        raw = prior.get("extracted", {})
+        if raw.get("status") == "published":
+            checks.append((Path(raw["root"]), raw))
+        elif not published:
+            raise ValueError("no verified raw installation for this exceptional title")
+        legacy = prior.get("legacy_unwrapped")
+        if legacy:
+            if (not published and (destination / job["root"]).exists()) or legacy[
+                "status"
+            ] not in {"absent", "quarantined"}:
                 raise ValueError(
-                    "no verified raw installation for this exceptional title"
+                    "legacy output still active or its move was interrupted"
                 )
-            tree = Path(expected["root"])
-            legacy = prior.get("legacy_unwrapped")
-            if legacy:
-                if (destination / job["root"]).exists() or legacy["status"] not in {
-                    "absent",
-                    "quarantined",
-                }:
-                    raise ValueError(
-                        "legacy output still active or its move was interrupted"
-                    )
-                if (
-                    legacy["status"] == "quarantined"
-                    and tree_digest(Path(legacy["path"]))["tree_sha256"]
-                    != legacy["tree_sha256"]
-                ):
-                    raise ValueError("quarantined legacy output has changed")
-        if tree_digest(tree) != {
-            k: expected[k] for k in ("tree_sha256", "bytes", "files")
-        }:
-            raise ValueError(f"tree no longer matches the receipt: {tree}")
+            if legacy["status"] == "quarantined":
+                checks.append((Path(legacy["path"]), legacy))
+        for tree, expected in checks:
+            if tree_digest(tree) != {
+                k: expected[k] for k in ("tree_sha256", "bytes", "files")
+            }:
+                raise ValueError(f"tree no longer matches the receipt: {tree}")
         return None
     except (KeyError, OSError, ValueError) as exc:
         return f"{job['root']}: {exc}"
@@ -641,6 +637,10 @@ def main():
             ]
             for future in as_completed(futures):
                 row = future.result()
+                older = completed.get(row["file_name"], {})
+                for key in ("extracted", "legacy_unwrapped"):
+                    if key in older:
+                        row[key] = older[key]
                 record_result(output, row)
                 counts[row["status"]] += 1
                 n = sum(counts.values())
