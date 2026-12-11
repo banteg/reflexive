@@ -151,6 +151,15 @@ def test_archive_reference_requires_a_distinct_build_hash_and_matching_metadata(
     assert bool(refs) == (mismatch is None)
 
 
+@pytest.mark.parametrize("digest", rebuild.integrated.WRAPPED_LOADERS)
+def test_retry_incomplete_detects_decrypted_children_that_still_use_the_sdk(digest):
+    output = {"strategy": "static", "sha256": digest}
+    row = {"status": "published", "outputs": [output]}
+    assert rebuild.incomplete_recovery(row)
+    output["sha256"] = "0" * 64
+    assert not rebuild.incomplete_recovery(row)
+
+
 def test_retry_incomplete_selects_unsupported_and_old_launcher_only_receipts(
     tmp_path, monkeypatch
 ):

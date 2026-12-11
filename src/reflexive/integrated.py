@@ -1,7 +1,8 @@
 """Bind the Reflexive SDK in known PE32 games to a local, offline implementation.
 
-These games have no inner executable. Replace just the SDK's DLL loader in
-the output copy. The game's own SDK front end still checks initialization
+Most of these games have no inner executable. Two have an SDK inside
+the encrypted child itself. Replace just the SDK's DLL loader in the
+output copy. The game's own SDK front end still checks initialization
 and calls through its original function pointer slots.
 """
 
@@ -22,9 +23,16 @@ RECHARGE_GAMES = {
     "ixsr2.exe": "9d8a8df5c5a53bd8052280abec8ae20a13e7ecd1bb628dadce925bf2af048c1f",
 }
 
+# These hashes refer to decrypted RWG children, before SDK preparation.
+WRAPPED_LOADERS = {
+    "d23788ee83489bd9c45af134d5e474afc0b3bafcce10136b70f7377651e9e644": 0x13B8C0,  # bbb.exe
+    "0d58986535999c3fab21507034a3973210c0a11770a87ca512095fc5839d983e": 0xB2D08,  # Plummit.exe
+}
+
 # Whole input executable SHA-256 -> SDK loader RVA. Never select by game name,
 # DLL hash, or presence of SDK strings alone. Several games include utilities.
 LOADERS = {
+    **WRAPPED_LOADERS,
     "cc1caa8eb3bac3006a8dea1227073b7bb50759c26dc59cd5657a0866090408d7": 0x4E960,  # AlienSky.exe
     "8307f59e14a8ffc4cdfa949ae62997b65511308de836ca0d010c8a4453564c5a": 0x4CCF0,  # around.exe
     "282755c47a4960b1b92ac420156474e89b26b931df1ca9599b0d0c936da7ee7e": 0x3E490,  # Atomaders.exe
@@ -151,11 +159,19 @@ def offline_loader(loader: int, initialized: int, slots: dict[str, int]) -> byte
     return bytes(code)
 
 
+def has_sdk_imports(data: bytes) -> bool:
+    """Flag a possible second SDK layer for validation, never authorize a patch."""
+    return b"radll_Initialize\0" in data and b"radll_HasTheProductBeenPurchased\0" in data
+
+
 def prepare(executable: Path) -> tuple[bytes, dict]:
-    data = executable.read_bytes()
+    return prepare_image(executable.read_bytes())
+
+
+def prepare_image(data: bytes) -> tuple[bytes, dict]:
     digest = hashlib.sha256(data).hexdigest()
     if digest not in LOADERS:
-        raise ValueError(f"unrecognized integrated game executable: {executable}")
+        raise ValueError(f"unrecognized integrated game executable: {digest}")
     loader = LOADERS[digest]
     with pefile.PE(data=data, fast_load=True) as pe:
         if pe.FILE_HEADER.Machine != pefile.MACHINE_TYPE["IMAGE_FILE_MACHINE_I386"]:

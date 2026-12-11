@@ -25,12 +25,15 @@ from .source_layout import repo_root
 
 
 def incomplete_recovery(row: dict) -> bool:
-    """The old direct strategy retained these front ends without their games."""
+    """Identify old launcher-only trees and decrypted games that still use the SDK."""
     if row["status"] == "unsupported":
         return True
     return row["status"] == "published" and any(
-        item["strategy"] == "direct"
-        and item["sha256"] in {integrated.RECHARGE_LAUNCHER, integrated.VOID_WAR_LAUNCHER}
+        (
+            item["strategy"] == "direct"
+            and item["sha256"] in {integrated.RECHARGE_LAUNCHER, integrated.VOID_WAR_LAUNCHER}
+        )
+        or (item["strategy"] == "static" and item["sha256"] in integrated.WRAPPED_LOADERS)
         for item in row["outputs"]
     )
 
@@ -496,7 +499,7 @@ def main():
     modes.add_argument(
         "--retry-incomplete",
         action="store_true",
-        help="retry unsupported installers and the two known launcher-only outputs in a completed pass",
+        help="retry unsupported installers, launcher-only trees and games that still use the embedded SDK",
     )
     modes.add_argument(
         "--verify",

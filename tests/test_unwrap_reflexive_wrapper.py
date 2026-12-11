@@ -432,6 +432,45 @@ def fixture_sdk_game(tmp_path, monkeypatch, *, backup=False):
     return exe
 
 
+def test_rwg_with_embedded_sdk_requires_a_known_decrypted_image(tmp_path, monkeypatch):
+    from reflexive import integrated
+
+    sdk = fixture_sdk_game(tmp_path, monkeypatch).read_bytes()[TEXT_OFFSET:]
+    plain = bytearray(build_pe(sdk + x86_code(64), len(sdk)))
+    struct.pack_into("<I", plain, plain.index(b".text\0") + 36, 0xE0000020)
+    digest = hashlib.sha256(plain).hexdigest()
+    monkeypatch.setattr(integrated, "LOADERS", {digest: TEXT_RVA})
+
+    source = tmp_path / "wrapped"
+    root, strategy, _ = write_wrapped_game(source, wrapper_skips_entry=False, payload_skip=0)
+    strategy.wrapper_binary.write_bytes(build_pe(x86_code(4), 0) + b"radll_Initialize\0")
+    config = encrypt_with_stream(CONFIG_TEXT, len(plain))
+    strategy.config_path.write_bytes(config)
+    seed = MODULE.derive_seed2(config, MODULE.parse_config(CONFIG_TEXT))
+    entry = TEXT_OFFSET + len(sdk)
+    encrypted = plain[:entry] + encrypt_with_stream(plain[entry:], seed)
+    strategy.child_payload.write_bytes(encrypted)
+    assert MODULE.decrypt_static_child(root, strategy)[0] == plain
+
+    [record] = MODULE.build_scan(source)["roots"]
+    target = tmp_path / "out"
+    result = MODULE.materialize_record(record, source, target, force=False)
+    assert result["strategy"] == "static"
+    assert result["child_code_check_method"] == "linear_x86"
+    assert result["code_check_method"] == "integrated_sdk_sha256"
+    assert result["input_sha256"] == digest
+    assert strategy.child_payload.read_bytes() == encrypted
+    output = target / "Game/game.exe"
+    prepared = output.read_bytes()
+    assert prepared[TEXT_OFFSET] == 0xE8 and prepared[entry:] == plain[entry:]
+
+    encrypted[TEXT_OFFSET + 0x700] ^= 1
+    strategy.child_payload.write_bytes(encrypted)
+    with pytest.raises(ValueError, match="unrecognized integrated"):
+        MODULE.materialize_record(record, source, target, force=True)
+    assert output.read_bytes() == prepared
+
+
 @pytest.mark.parametrize("backup", [False, True])
 def test_integrated_recovery_keeps_source_and_utility_and_drops_support(tmp_path, monkeypatch, backup):
     from reflexive import unwrapper_sweep

@@ -22,7 +22,7 @@ from unicorn.x86_const import (
     UC_X86_REG_ESP,
 )
 
-from reflexive import integrated, unwrap
+from reflexive import integrated, unwrap, wrapper_versions
 
 STACK = 0x70000000
 RETURN = STACK + 0x1000
@@ -109,14 +109,25 @@ def exercise(image, base, loader, flag, slots):
 def check(source: Path, output: Path):
     seen = set()
     for path in sorted(source.rglob("*")):
-        if not path.name.casefold().endswith((".exe", ".exe.bak")) or not path.is_file():
+        if not path.name.casefold().endswith((".exe", ".exe.bak", ".rwg")) or not path.is_file():
             continue
         data = path.read_bytes()
+        if path.suffix.casefold() == ".rwg":
+            # The two SDK-bearing RWGs keep their binding names in plaintext.
+            if not integrated.has_sdk_imports(data):
+                continue
+            record = wrapper_versions.build_record(path.parent, source)
+            strategy = unwrap.choose_strategy(record, path.parent)
+            assert strategy.kind == "static" and strategy.child_payload == path
+            data, _ = unwrap.decrypt_static_child(path.parent, strategy)
+            assert hashlib.sha256(data).hexdigest() in integrated.WRAPPED_LOADERS
+            dest = output / path.parent.relative_to(source) / strategy.output_executable_name
+        else:
+            dest = output / path.relative_to(source).with_name(unwrap.static_output_name(path))
         digest = hashlib.sha256(data).hexdigest()
         if digest not in integrated.LOADERS:
             continue
         loader = integrated.LOADERS[digest]
-        dest = output / path.relative_to(source).with_name(unwrap.static_output_name(path))
         assert not (dest.parent / "ReflexiveArcade").exists()
         with pefile.PE(data=data, fast_load=True) as original:
             flag, slots = integrated.bindings(original, data, loader)
@@ -156,7 +167,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     seen = set()
     for source, output in args.pair:
-        verified = check(source, output)
+        verified = check(source.resolve(), output.resolve())
         print(f"Checked {len(verified)} distinct builds from {source}")
         seen.update(verified)
     if len(seen) != args.expect:

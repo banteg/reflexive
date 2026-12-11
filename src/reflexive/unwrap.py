@@ -1051,8 +1051,14 @@ def prepare_executables(
                 raise ValueError("ReCharge game set changed during preparation")
         return prepared
     if strategy.kind == "static":
-        child = decrypt_static_child(wrapper_root, strategy, reference_sha256=reference_sha256)
-        if child[1].get("config_fallback") == "cash_cow_repack" and not (
+        data, details = decrypt_static_child(wrapper_root, strategy, reference_sha256=reference_sha256)
+        # Betty's Beer Bar and Plummit still call the SDK after RWG decryption.
+        # Validate the complete plaintext image before preparing a second layer.
+        if integrated.has_sdk_imports(data):
+            data, sdk = integrated.prepare_image(data)
+            details["child_code_check_method"] = details["code_check_method"]
+            details.update(sdk)
+        if details.get("config_fallback") == "cash_cow_repack" and not (
             wrapper_root.parent / "data" / "CashCow.jar"
         ).is_file():
             warnings.warn(
@@ -1060,7 +1066,7 @@ def prepare_executables(
                 "Use the original CashCowSetup.exe for the complete game.",
                 stacklevel=2,
             )
-        return {strategy.wrapper_binary: child}
+        return {strategy.wrapper_binary: (data, details)}
     raise ValueError(f"cannot prepare executable for {strategy.kind}")
 
 
