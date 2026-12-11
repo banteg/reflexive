@@ -352,3 +352,21 @@ def test_reference_requires_exact_entire_image_after_entry_checks_fail() -> None
         MODULE.native_entry_evidence(image[:-1] + b"\0", start, 128, reference_sha256=reference)
     with pytest.raises(RuntimeError, match="not plausible x86"):
         MODULE.verify_native_entry_code(image, start, 128)
+
+
+def test_mixed_case_launcher_recovers_rwg(tmp_path: Path) -> None:
+    root, strategy, plain = write_wrapped_game(tmp_path, wrapper_skips_entry=False, payload_skip=0)
+    launcher = root / "game.Exe"
+    strategy.wrapper_binary.rename(launcher)
+    launcher.write_bytes(build_pe(x86_code(4), 0) + b"radll_Initialize\0")
+    (root / "Unins000.EXE").write_bytes(b"ignored")
+    (root / "Data.exe").mkdir()
+
+    [record] = MODULE.build_scan(tmp_path)["roots"]
+    assert record["primary_wrapper_binary"]["name"] == "game.Exe"
+    output = tmp_path / "output"
+    result = MODULE.materialize_record(record, tmp_path, output, force=False)
+    assert result["strategy"] == "static"
+    assert (output / "Game/game.Exe").read_bytes() == plain
+    assert not (output / "Game/game.RWG").exists()
+    assert launcher.read_bytes() != plain

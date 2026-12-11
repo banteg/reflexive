@@ -25,7 +25,7 @@ WRAPPER_MARKERS = {
     "has_wrapper_load_error": b"The ReflexiveArcade.dll file could not be loaded",
 }
 BUILD_STRING_RE = re.compile(rb"Build\s+(\d{2,4})\x00")
-SKIP_EXE_NAMES = {"ReflexiveArcade.exe", "unins000.exe"}
+SKIP_EXE_NAMES = {"reflexivearcade.exe", "unins000.exe"}
 DLL_MAJOR_BY_SECTION_HASH = {
     (
         "d8a3dbb9bc2bb23c02c9f435424adfc4810c302248440a98c7ffb7b44f441ddb",
@@ -170,8 +170,8 @@ def support_dll_record(path: Path) -> dict[str, object]:
 def top_level_executable_candidates(wrapper_root: Path) -> list[Path]:
     return sorted(
         path
-        for path in wrapper_root.glob("*.exe")
-        if path.name not in SKIP_EXE_NAMES
+        for path in wrapper_root.glob("*.exe", case_sensitive=False)
+        if path.is_file() and path.name.casefold() not in SKIP_EXE_NAMES
     )
 
 
