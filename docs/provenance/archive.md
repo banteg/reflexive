@@ -1,5 +1,10 @@
 # Archive
 
+The [December 2026 retest](../notes/executable_recovery.md) covers the 26 previously unsupported
+roots, six incorrect launcher selections and two decrypted games with a second SDK layer.
+Cash Cow lacks the game JAR and part of its Java runtime in this repack. The original
+RuTracker installer includes those files.
+
 ## Source Record
 
 - Source id: `archive`

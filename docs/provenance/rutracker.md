@@ -1,5 +1,9 @@
 # RuTracker
 
+The [December 2026 rebuild](../notes/executable_recovery.md) recovered all 1,697 effective roots from
+1,696 pinned installers. It covers the 36 former exceptions, two launcher-only trees and two
+decrypted games with a second SDK layer. The earlier snapshots document the original reconstruction.
+
 ## Source Record
 
 - Source id: `rutracker`
@@ -50,7 +54,7 @@ What is confirmed so far:
 
 - Single root: `uv run reflexive unwrap --extracted-root artifacts/extracted/rutracker --force "10 Days Under The Sea"`
 - Full source sweep: `uv run reflexive unwrapper-sweep --extracted-root artifacts/extracted/rutracker --output-root artifacts/unwrapped/rutracker --markdown-out docs/generated/rutracker/unwrapper_sweep.md --json-out docs/generated/rutracker/unwrapper_sweep.json`
-- Current sweep summary:
+- Historical sweep summary:
   - `1697` effective wrapper roots scanned
   - `1661` successful roots
   - `1612` successful `static` roots
@@ -110,10 +114,9 @@ Confirmed from the local torrent metadata:
 - installer naming is consistent with titles like `10DaysUnderTheSeaSetup.exe`, `4ElementsSetup.exe`,
   `AbraAcademySetup.exe`, and `20000LeaguesUndertheSeaSetup.exe`
 
-What is not confirmed yet:
-
-- whether the unsupported `dll_only_with_application_dat` and integrated `other` layouts can be
-  handled statically, or need a shim/patch strategy instead
+Games in the `dll_only_with_application_dat` and `other` layouts can have different recovery
+paths. The [per-root manifest](../generated/rutracker/executable_recovery.csv) records the
+strategy and executable hash for each build.
 
 ## Quick Triage
 
@@ -157,13 +160,12 @@ This source is no longer just a placeholder. The torrent manifest confirms a muc
 installer corpus than the `archive` repack source and strongly suggests mostly original
 `*Setup.exe` installers rather than bundled repack volumes.
 
-The current archive overlap also means a large part of the future rutracker intake is already
-understood on the wrapper side once extraction works:
+The initial overlap analysis used the historical Archive.org sweep.
 
 - `1058` rutracker setup names match titles in the current archive corpus
 - `1057` of those map cleanly onto effective archive unwrap roots
-- `1037` of those effective overlap roots are already handled by the current unwrapper
-- the remaining known overlap-side post-extraction gaps are the `20` integrated-wrapper titles now
+- `1037` of those effective overlap roots were handled by the initial unwrapper
+- the initial probe flagged `20` integrated-wrapper titles,
   listed in `docs/generated/rutracker/probe.md`
 
 The Ru.Board dump now sharpens that picture further:
@@ -176,7 +178,7 @@ The Ru.Board dump now sharpens that picture further:
   `listkg` artifacts and explains why certain non-unwrapped titles are better modeled as keygen
   fallbacks than as pure unwrap targets
 
-The extraction blocker is now more specific:
+The original extraction investigation found two limitations.
 
 - standard `innoextract` rejects representative overlap and non-overlap installers as `Not a
   supported Inno Setup installer!`
@@ -184,18 +186,21 @@ The extraction blocker is now more specific:
 - where `7z` does return success, it only exposes a trailing branding ZIP rather than the actual
   installer payload
 
-So the outer installer problem is solved. The remaining engineering work is concentrated in the
-tail of wrapper layouts that are still unsupported after extraction:
+Once the outer installer was handled, 36 roots still lacked a recovery strategy.
+The [cross-collection comparison](../generated/comparisons/recovery_changes.csv)
+records how each of those builds is handled now.
 
-- `36` unsupported roots, dominated by integrated launchers and `dll_only_with_application_dat`
-  layouts
-- no remaining execution errors in the current static sweep
+## November 2026 reconstruction
 
-## Next Steps
+The March snapshot was created before commit `615d946` corrected the position of the encrypted entry region. An EXE could match its March inventory hash and still fault on its first instructions. Fresh extraction of Bricks of Egypt, Bejeweled 2 Deluxe and Snail Mail produced exact matches to their independently catalogued Archive executables. This also exposed missing assets in games whose wrapper resides in a subdirectory.
 
-- reduce the remaining `36` unsupported roots, starting with integrated launchers and
-  `dll_only_with_application_dat` layouts
-- compare unsupported rutracker layouts against the existing archive-side unsupported set to decide
-  whether one shared shim strategy can cover both sources
-- sample non-overlap families to see which third-party portal installers still land in
-  Reflexive-style wrapper trees after extraction
+The rebuild processed all **1,696** installers from the pinned installer snapshot. Each pre-existing title directory was replaced by a complete validated tree using an atomic swap on the same volume. The result was **1,660 title directories**, **1,661 game executables** and **796,949 files** in the unwrapped library. Alpha Ball, Blowfish and Gekko Mahjong retain the original installer's siblings and nested data. Code validation now recognizes multiple real startup sequences, including VB6 and MSVC exception registration. Seven recovered outputs that did not pass a structural check were independently validated by an exact whole-executable Archive hash.
+
+The 36 titles with unsupported wrappers have complete normal installations under `artifacts/extracted/rutracker`. Puzzle Solitaire also has its normal installation there because its executable was recovered on a later retry. Final readback verified the original 64,177,389,058 installer bytes and every path and file digest in the 1,660 unwrapped and 37 retained normal installations. The March corpus and engine comparison reports describe the historical snapshot.
+
+The rebuild command takes the installer directory, the existing unwrapped destination and an external journal path. Reusing a journal with `--resume` verifies prior published trees before skipping them. After the run, `--retain-exceptions` preserves normal installations outside the unwrapped tree, and `--verify` checks the pinned source hashes and contents again.
+
+```sh
+uv run python -m reflexive.rebuild_corpus artifacts/sources/rutracker artifacts/unwrapped/rutracker \
+  --journal artifacts/corpus-rebuild/results.jsonl --workers 6
+```
