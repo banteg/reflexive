@@ -95,7 +95,7 @@ def build_report(extracted_root: Path) -> dict[str, Any]:
     return {
         "generated_from": display_path(extracted_root),
         "methodology": {
-            "static_strategy": "For wrapper roots that carry an encrypted child file (*.RWG, RAW_001.exe, or RAW_001.dat), derive the RAW_002 config seed from the wrapper-side dependency file sizes, decrypt RAW_002 statically, derive the child-payload seed from the encrypted RAW_002 header, and patch the decrypted entrypoint-to-section-end span back into the child PE on disk.",
+            "static_strategy": "Decrypt the game from an RWG or RAW_001 child using RAW_002. One verified Cash Cow repack lacks RAW_002 and requires exact input and output hashes. Check the decrypted game for an embedded SDK before publication.",
             "integrated_strategy": "For exact supported builds that embed the SDK, replace the loader in a copy of the game executable with local callbacks.",
             "direct_strategy": "For helper and dll-only layouts where a non-wrapper game executable is already present at the top level, carry that executable forward and drop Reflexive wrapper artifacts.",
             "output_shape": output_shape,
