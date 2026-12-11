@@ -68,6 +68,18 @@ Resume an interrupted batch run without redoing completed work:
 reflexive extract --all path/to/installers --unwrap --keep-extracted --skip-existing
 ```
 
+### Find RAW_001 and read RAW_002
+
+Run `inspect` on a complete extracted game directory. Keep the launcher, artwork and `ReflexiveArcade` folder together. The tool uses those files to decode the configuration.
+
+```sh
+reflexive download AddEmUpSetup.exe
+reflexive extract AddEmUpSetup.exe raw
+reflexive inspect raw
+```
+
+The JSON lists one entry per game root. In Add 'Em Up, `child_payload` points to `RAW_001.exe` and `config_path` points to `ReflexiveArcade/RAW_002.wdt`. Other games use `RAW_001.dat` or a `.RWG` file for the payload. The `config` field contains the decoded settings, `{}` for an empty file or `null` when no configuration could be read. Inspection leaves the game files untouched. Use `extract --unwrap` for a separate recovered game tree.
+
 ### Generate registration codes
 
 In the Reflexive launcher, click "Already Paid", then choose "I'm not connected to the internet", copy the product code, then run:

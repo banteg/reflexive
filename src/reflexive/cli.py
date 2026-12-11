@@ -22,6 +22,12 @@ COMMANDS = (
         section="tool",
     ),
     Command(
+        name="inspect",
+        module="inspect_game",
+        description="Locate game payloads and read RAW_002 settings.",
+        section="tool",
+    ),
+    Command(
         name="unwrap",
         module="unwrap",
         description="Statically unwrap Reflexive wrapper payloads.",
