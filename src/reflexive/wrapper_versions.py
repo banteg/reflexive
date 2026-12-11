@@ -194,11 +194,19 @@ def build_record(wrapper_root: Path, extracted_root: Path) -> dict[str, object]:
     if support_exe.is_file():
         candidates.append(scan_binary(support_exe, "support_exe"))
 
-    for path in sorted(wrapper_root.glob("*.exe.BAK")):
+    for path in sorted(wrapper_root.glob("*.exe.BAK", case_sensitive=False)):
         candidates.append(scan_binary(path, "launcher_bak"))
 
     for path in top_level_executable_candidates(wrapper_root):
-        candidates.append(scan_binary(path, "top_level_exe"))
+        try:
+            candidates.append(scan_binary(path, "top_level_exe"))
+        except pefile.PEFormatError:
+            # Risk II also ships a DOS FAKECD.EXE. Retain non-PE utilities
+            # as ordinary assets, while still surfacing damaged wrappers.
+            data = path.read_bytes()
+            if any(marker in data for marker in WRAPPER_MARKERS.values()):
+                raise
+            record["notes"].append(f"non_pe_executable={path.name}")
 
     record["binary_candidates"] = candidates
     primary = choose_primary_wrapper_binary(candidates)

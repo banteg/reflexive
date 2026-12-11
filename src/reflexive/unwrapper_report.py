@@ -96,6 +96,7 @@ def build_report(extracted_root: Path) -> dict[str, Any]:
         "generated_from": display_path(extracted_root),
         "methodology": {
             "static_strategy": "For wrapper roots that carry an encrypted child file (*.RWG, RAW_001.exe, or RAW_001.dat), derive the RAW_002 config seed from the wrapper-side dependency file sizes, decrypt RAW_002 statically, derive the child-payload seed from the encrypted RAW_002 header, and patch the decrypted entrypoint-to-section-end span back into the child PE on disk.",
+            "integrated_strategy": "For exact supported builds that embed the SDK, replace the loader in a copy of the game executable with local callbacks.",
             "direct_strategy": "For helper and dll-only layouts where a non-wrapper game executable is already present at the top level, carry that executable forward and drop Reflexive wrapper artifacts.",
             "output_shape": output_shape,
             "validation": "The static decryptor matches the earlier runtime-captured outputs byte-for-byte on eight cross-family roots: 10 Days Under The Sea, A Pirates Legend, Diamond Drop, Emperors Mahjong, Home Sweet Home, Astrobatics, Ice Cream Tycoon, and Alpha Ball/bin.",
@@ -167,6 +168,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         "## Methodology",
         "",
         f"- Static strategy: {report['methodology']['static_strategy']}",
+        f"- Integrated strategy: {report['methodology']['integrated_strategy']}",
         f"- Direct strategy: {report['methodology']['direct_strategy']}",
         f"- Output shape: {report['methodology']['output_shape']}",
         f"- Validation: {report['methodology']['validation']}",

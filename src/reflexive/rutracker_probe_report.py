@@ -188,7 +188,7 @@ def collect_overlap_analysis(
         "summary": {
             "manifest_overlap_count": attribution_report["summary"]["archive_overlap_count"],
             "effective_overlap_count": len(overlap_entries),
-            "ready_now_count": strategy_counter["static"] + strategy_counter["direct"],
+            "ready_now_count": strategy_counter["static"] + strategy_counter["direct"] + strategy_counter["integrated"],
             "strategy_counts": [{"strategy": key, "count": count} for key, count in sorted(strategy_counter.items())],
             "layout_counts": [{"layout": key, "count": count} for key, count in layout_counter.most_common()],
             "launcher_build_counts": [{"build": key, "count": count} for key, count in build_counter.most_common()],
@@ -557,18 +557,8 @@ def build_plan(
             "current archive corpus if extraction yields comparable wrapper trees."
         ),
         (
-            "The existing static/direct unwrapper path should remain the default for extracted trees that contain "
-            "`RAW_001*`, `RAW_002*`, `*.RWG`, or familiar `ReflexiveArcade.dll` layouts."
-        ),
-        (
-            "The main new engineering work is likely installer extraction rather than new decryption logic: "
-            "we need to detect the original portal installer families first, then feed their extracted output into "
-            "the current wrapper scanner and unwrapper."
-        ),
-        (
-            "The currently known archive-side gaps are concentrated in the integrated-wrapper cohort, so titles that "
-            "line up with those roots should be treated as likely post-extraction reversing targets rather than "
-            "simple extractor work."
+            "Check each extracted build with the current scanner. Integrated SDK support depends on "
+            "the exact executable hash, so the same title can have different results in each collection."
         ),
     ]
 
@@ -643,7 +633,7 @@ def build_report(
         "methodology": {
             "manifest": "Use the readable rutracker torrent manifest as the stable installer list and title namespace.",
             "overlap": "Map manifest installer names onto the current archive extracted corpus by normalized title, then translate those matches onto effective unwrap roots.",
-            "unwrap_readiness": "Use the archive unwrapper sweep to determine whether a matched title is already handled via `static`, `direct`, or remains `unsupported`.",
+            "unwrap_readiness": "Use the archive unwrapper sweep to determine whether a matched title is already handled via `static`, `direct`, `integrated`, or remains `unsupported`.",
             "stub_probe": "When the live rutracker source is readable, classify installer stubs from their container header, embedded marker strings, and PE version metadata.",
         },
         "live_source_probe": live_probe,

@@ -38,7 +38,7 @@ def load_unwrapper_module() -> Any:
 
 def render_markdown(report: dict[str, Any]) -> str:
     summary = report["summary"]
-    success_heading = "Successfully Materialized" if report["mode"] == "materialize" else "Decryptable Roots"
+    success_heading = "Successfully Materialized" if report["mode"] == "materialize" else "Recoverable Roots"
     lines: list[str] = [
         "# Reflexive Unwrapper Sweep",
         "",
@@ -48,7 +48,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         f"- Effective wrapper roots scanned: {summary['effective_root_count']}",
         f"- Successful roots: {summary['ok_count']}",
-        f"- Not yet decryptable roots: {summary['not_decryptable_count']}",
+        f"- Unrecovered roots: {summary['not_decryptable_count']}",
         f"- Reported unsupported: {summary['unsupported_count']}",
         f"- Execution errors: {summary['error_count']}",
     ]
@@ -113,8 +113,9 @@ def build_report(extracted_root: Path, output_root: Path, force: bool, probe_onl
     ok_strategy_counter: Counter[str] = Counter()
     error_strategy_counter: Counter[str] = Counter()
 
+    roots = {extracted_root / record["root"] for record in records}
     if not probe_only:
-        output_root.mkdir(parents=True, exist_ok=True)
+        module.validate_output_root(extracted_root, output_root)
 
     total = len(records)
     for index, record in enumerate(records, start=1):
@@ -122,6 +123,7 @@ def build_report(extracted_root: Path, output_root: Path, force: bool, probe_onl
         wrapper_root = extracted_root / relative_root
         predicted = module.choose_strategy(record, wrapper_root)
         destination_root = output_root / relative_root
+        existed = destination_root.exists()
 
         print(f"[{index}/{total}] {relative_root}")
 
@@ -140,17 +142,16 @@ def build_report(extracted_root: Path, output_root: Path, force: bool, probe_onl
                         "output_executable": None if predicted.direct_executable is None else predicted.direct_executable.name,
                     }
                 else:
-                    probe_summary = module.probe_static_child(wrapper_root, predicted)
+                    module.prepare_executables(wrapper_root, predicted)
                     summary = {
                         "status": "ok",
                         "strategy": predicted.kind,
                         "output_executable": predicted.output_executable_name,
-                        **probe_summary,
                     }
             else:
-                summary = module.materialize_record(record, extracted_root, output_root, force=force)
+                summary = module.materialize_record(record, extracted_root, output_root, force=force, roots=roots)
         except Exception as exc:
-            if not probe_only:
+            if not probe_only and not existed:
                 shutil.rmtree(destination_root, ignore_errors=True)
             error_roots.append(
                 {
@@ -253,7 +254,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--probe-only",
         action="store_true",
-        help="Validate decryptability without materializing support trees (default).",
+        help="Validate recovery without materializing support trees (default).",
     )
     return parser.parse_args()
 

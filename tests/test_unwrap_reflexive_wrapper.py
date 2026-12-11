@@ -1,3 +1,4 @@
+import hashlib
 import struct
 from pathlib import Path
 
@@ -340,7 +341,6 @@ def test_packed_startup_validates_control_transfers_and_target(kind: str) -> Non
 
 
 def test_reference_requires_exact_entire_image_after_entry_checks_fail() -> None:
-    import hashlib
 
     image = build_pe(b"\xfa" * 1024, ENTRY_OFFSET)
     start = TEXT_OFFSET + ENTRY_OFFSET
@@ -360,13 +360,216 @@ def test_mixed_case_launcher_recovers_rwg(tmp_path: Path) -> None:
     strategy.wrapper_binary.rename(launcher)
     launcher.write_bytes(build_pe(x86_code(4), 0) + b"radll_Initialize\0")
     (root / "Unins000.EXE").write_bytes(b"ignored")
+    (root / "FAKECD.EXE").write_bytes(b"MZ" + bytes(128))
     (root / "Data.exe").mkdir()
 
     [record] = MODULE.build_scan(tmp_path)["roots"]
     assert record["primary_wrapper_binary"]["name"] == "game.Exe"
+    assert "non_pe_executable=FAKECD.EXE" in record["notes"]
     output = tmp_path / "output"
     result = MODULE.materialize_record(record, tmp_path, output, force=False)
     assert result["strategy"] == "static"
     assert (output / "Game/game.Exe").read_bytes() == plain
+    assert (output / "Game/FAKECD.EXE").read_bytes() == (root / "FAKECD.EXE").read_bytes()
     assert not (output / "Game/game.RWG").exists()
     assert launcher.read_bytes() != plain
+
+
+def test_known_missing_config_payload_requires_both_hashes_and_expected_output(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    root, strategy, plain = write_wrapped_game(tmp_path, wrapper_skips_entry=False, payload_skip=0)
+    seed = MODULE.derive_seed2(strategy.config_path.read_bytes(), MODULE.parse_config(CONFIG_TEXT))
+    strategy.config_path.unlink()
+    strategy = replace(strategy, config_path=None)
+    wrapper = hashlib.sha256(strategy.wrapper_binary.read_bytes()).hexdigest()
+    child = hashlib.sha256(strategy.child_payload.read_bytes()).hexdigest()
+    monkeypatch.setattr(MODULE, "CASH_COW_WRAPPER", wrapper)
+    monkeypatch.setattr(MODULE, "CASH_COW_PAYLOAD", child)
+    monkeypatch.setattr(MODULE, "CASH_COW_SEED", seed)
+    with pytest.raises(RuntimeError, match="independent launcher"):
+        MODULE.decrypt_static_child(root, strategy)
+    monkeypatch.setattr(MODULE, "CASH_COW_OUTPUT", hashlib.sha256(plain).hexdigest())
+    game, summary = MODULE.decrypt_static_child(root, strategy)
+    assert game == plain
+    assert summary["config_path"] is None and summary["config_fallback"] == "cash_cow_repack"
+    with pytest.warns(UserWarning, match="CashCow.jar"):
+        MODULE.prepare_executables(root, strategy)
+    for path in (strategy.wrapper_binary, strategy.child_payload):
+        original = path.read_bytes()
+        path.write_bytes(original + b"!")
+        with pytest.raises(RuntimeError, match="unexpected Cash Cow"):
+            MODULE.decrypt_static_child(root, strategy)
+        path.write_bytes(original)
+
+
+def fixture_sdk_game(tmp_path, monkeypatch, *, backup=False):
+    from reflexive import integrated
+
+    root = tmp_path / "raw/Game"
+    support = root / "ReflexiveArcade"
+    support.mkdir(parents=True)
+    (support / "ReflexiveArcade.dll").write_bytes(build_pe(b"\xc3", 0))
+    for name in ("Application.dat", "Arcade.dat"):
+        (support / name).touch()
+    (root / "Report.exe").write_bytes(build_pe(b"\xc3", 0))
+    # A synthetic RWX section contains the loader, names and empty SDK globals.
+    base = IMAGE_BASE + TEXT_RVA
+    code = bytearray(b"\xc6\x05" + struct.pack("<I", base + 0xC00) + b"\x01")
+    strings = bytearray()
+    for index, name in enumerate(integrated.CALLBACKS):
+        code.extend(b"\x68" + struct.pack("<I", base + 0x800 + len(strings)))
+        code.extend(b"\x50\xff\xd6\x85\xc0\xa3" + struct.pack("<I", base + 0xC04 + 4 * index) + b"\x75\x00")
+        strings.extend(f"radll_{name}\0".encode())
+    code = (code.ljust(0x800, b"\xcc") + strings).ljust(0x1000, b"\0")
+    image = bytearray(build_pe(code, 0))
+    struct.pack_into("<I", image, image.index(b".text\0") + 36, 0xE0000020)
+    exe = root / ("Game.exe.BAK" if backup else "Game.exe")
+    exe.write_bytes(image)
+    if backup:
+        (root / "Game.exe").write_bytes(build_pe(b"\x90\xc3", 0))
+    monkeypatch.setattr(integrated, "LOADERS", {hashlib.sha256(image).hexdigest(): TEXT_RVA})
+    return exe
+
+
+@pytest.mark.parametrize("backup", [False, True])
+def test_integrated_recovery_keeps_source_and_utility_and_drops_support(tmp_path, monkeypatch, backup):
+    from reflexive import unwrapper_sweep
+
+    exe = fixture_sdk_game(tmp_path, monkeypatch, backup=backup)
+    source, dest = tmp_path / "raw", tmp_path / "out"
+    before = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    probe = unwrapper_sweep.build_report(source, dest, force=False, probe_only=True)
+    assert not dest.exists()
+    assert probe["ok_roots"] == [{"root": "Game", "strategy": "integrated", "output_executable": "Game.exe"}]
+    actual = unwrapper_sweep.build_report(source, dest, force=False, probe_only=False)
+    assert actual["summary"] == probe["summary"]
+    assert sorted(p.name for p in (dest / "Game").iterdir()) == ["Game.exe", "Report.exe"]
+    output = (dest / "Game/Game.exe").read_bytes()
+    assert len(output) == len(before[exe])
+    assert output[TEXT_OFFSET] == 0xE8
+    assert output[TEXT_OFFSET + 512 :] == before[exe][TEXT_OFFSET + 512 :]
+    assert all(path.read_bytes() == original for path, original in before.items())
+
+
+def test_changed_sdk_game_is_not_mistaken_for_utility_or_published(tmp_path, monkeypatch):
+    exe = fixture_sdk_game(tmp_path, monkeypatch)
+    source, dest = tmp_path / "raw", tmp_path / "out"
+    [record] = MODULE.build_scan(source)["roots"]
+    (dest / "Game").mkdir(parents=True)
+    previous = dest / "Game/Game.exe"
+    previous.write_bytes(b"previous")
+    exe.write_bytes(exe.read_bytes() + b"changed")
+    with pytest.raises(ValueError, match="unrecognized integrated"):
+        MODULE.materialize_record(record, source, dest, force=True)
+    [rescanned] = MODULE.build_scan(source)["roots"]
+    assert MODULE.materialize_record(rescanned, source, dest, force=True)["status"] == "unsupported"
+    assert previous.read_bytes() == b"previous"
+
+
+def test_packaged_archive_hashes_require_exact_match_and_respect_explicit_reference(monkeypatch):
+
+    image = build_pe(b"\xfa" * 1024, ENTRY_OFFSET)
+    monkeypatch.setattr(MODULE, "ARCHIVE_EXECUTABLE_HASHES", {hashlib.sha256(image).hexdigest()})
+    start = TEXT_OFFSET + ENTRY_OFFSET
+    assert MODULE.native_entry_evidence(image, start, 128)[1] == "archive_sha256"
+    with pytest.raises(RuntimeError, match="not plausible x86"):
+        MODULE.native_entry_evidence(image + b"!", start, 128)
+    with pytest.raises(RuntimeError, match="not plausible x86"):
+        MODULE.native_entry_evidence(image, start, 128, reference_sha256="0" * 64)
+
+
+def test_integrated_game_takes_priority_over_support_and_configuration_tools(tmp_path, monkeypatch):
+    from reflexive import integrated_wrappers
+
+    game = fixture_sdk_game(tmp_path, monkeypatch)
+    helper = game.parent / "ReflexiveArcade.exe"
+    helper.write_bytes(build_pe(b"\xc3", 0) + b"radll_Initialize\0")
+    source = tmp_path / "raw"
+    [record] = MODULE.build_scan(source)["roots"]
+    assert record["primary_wrapper_binary"]["role"] == "support_exe"
+    assert integrated_wrappers.structural_candidate(record, game.parent) == (True, [])
+    summary = MODULE.materialize_record(record, source, tmp_path / "out", False)
+    assert summary["strategy"] == "integrated"
+    assert Path(summary["output_executable"]).name == "Game.exe"
+    assert not (tmp_path / "out/Game/ReflexiveArcade.exe").exists()
+    game.write_bytes(game.read_bytes() + b"changed")
+    [record] = MODULE.build_scan(source)["roots"]
+    assert MODULE.choose_strategy(record, game.parent).kind == "unsupported"
+
+
+def test_two_game_chooser_requires_and_prepares_both_variants(tmp_path, monkeypatch):
+    from reflexive import integrated
+
+    game = fixture_sdk_game(tmp_path, monkeypatch)
+    chooser = game.parent / "Chooser.exe"
+    chooser.write_bytes(build_pe(b"\xc3", 0) + b"ixsr1.exe\0ixsr2.exe\0")
+    first = game.rename(game.parent / "ixsr1.exe")
+    second = game.parent / "ixsr2.exe"
+    second.write_bytes(first.read_bytes() + b"variant")
+    hashes = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in (first, second)}
+    monkeypatch.setattr(integrated, "RECHARGE_LAUNCHER", hashlib.sha256(chooser.read_bytes()).hexdigest())
+    monkeypatch.setattr(integrated, "RECHARGE_GAMES", hashes)
+    monkeypatch.setattr(integrated, "LOADERS", {digest: TEXT_RVA for digest in hashes.values()})
+    source, dest = tmp_path / "raw", tmp_path / "out"
+    [record] = MODULE.build_scan(source)["roots"]
+    summary = MODULE.materialize_record(record, source, dest, False)
+    assert summary["strategy"] == "integrated"
+    assert Path(summary["output_executable"]).read_bytes() == chooser.read_bytes()
+    assert summary["game_binaries"] == [first.name, second.name]
+    for path in (first, second):
+        assert (dest / "Game" / path.name).read_bytes()[TEXT_OFFSET] == 0xE8
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == hashes[path.name]
+    second.write_bytes(second.read_bytes() + b"changed")
+    with pytest.raises(ValueError, match="unrecognized integrated"):
+        MODULE.materialize_record(record, source, dest, force=True)
+    assert (dest / "Game" / second.name).read_bytes()[TEXT_OFFSET] == 0xE8
+    second.unlink()
+    [record] = MODULE.build_scan(source)["roots"]
+    assert MODULE.choose_strategy(record, first.parent).kind == "unsupported"
+    first.unlink()
+    [record] = MODULE.build_scan(source)["roots"]
+    assert MODULE.choose_strategy(record, first.parent).kind == "unsupported"
+
+
+def test_invalid_sdk_slot_prevents_publication(tmp_path, monkeypatch):
+    from reflexive import integrated
+
+    game = fixture_sdk_game(tmp_path, monkeypatch)
+    data = bytearray(game.read_bytes())
+    struct.pack_into("<I", data, TEXT_OFFSET + 2, IMAGE_BASE + 0x900000)
+    game.write_bytes(data)
+    monkeypatch.setattr(integrated, "LOADERS", {hashlib.sha256(data).hexdigest(): TEXT_RVA})
+    with pytest.raises(ValueError, match="outside writable data"):
+        integrated.prepare(game)
+
+
+def test_sweep_single_root_refuses_overlapping_output(tmp_path, monkeypatch):
+    from reflexive import unwrapper_sweep
+
+    game = fixture_sdk_game(tmp_path, monkeypatch)
+    original = game.read_bytes()
+    with pytest.raises(ValueError, match="separate"):
+        unwrapper_sweep.build_report(game.parent, game.parent, force=True, probe_only=False)
+    assert game.read_bytes() == original
+    report = unwrapper_sweep.build_report(game.parent, tmp_path / "out", force=False, probe_only=False)
+    assert report["summary"]["ok_count"] == 1
+    assert (tmp_path / "out/Game.exe").is_file()
+
+
+def test_selected_parent_recovers_nested_root_and_sibling_assets_only(tmp_path):
+    source = tmp_path / "source"
+    game = source / "Game"
+    root, strategy, plain = write_wrapped_game(game, wrapper_skips_entry=False, payload_skip=0)
+    strategy.wrapper_binary.write_bytes(build_pe(x86_code(4), 0) + b"radll_Initialize\0")
+    root.rename(game / "bin")
+    (game / "data").mkdir()
+    (game / "data/level").write_bytes(b"level")
+    (source / "Unrelated").mkdir()
+    (source / "Unrelated/file").write_bytes(b"other")
+    out = tmp_path / "out"
+    assert MODULE.main(["--extracted-root", str(source), "--output-root", str(out), "Game"]) == 0
+    assert (out / "Game/bin/game.exe").read_bytes() == plain
+    assert (out / "Game/data/level").read_bytes() == b"level"
+    assert not (out / "Unrelated").exists()
+    assert not (out / "Game/bin/ReflexiveArcade").exists()
