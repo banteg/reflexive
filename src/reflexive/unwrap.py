@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import os
 import shutil
-import sys
+import warnings
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +19,7 @@ from typing import Any, Iterable
 import pefile
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs
 
-from . import wrapper_versions
+from . import integrated, wrapper_versions
 from .source_layout import display_path, repo_root, infer_source_id_from_extracted_root
 from .source_layout import unwrapped_root as source_unwrapped_root
 
@@ -28,6 +29,15 @@ STATE_WORDS = 250
 NATIVE_ENTRY_SKIP = 5
 # Only wrapper builds that leave the first entrypoint bytes in plaintext carry this error string.
 NATIVE_ENTRY_SKIP_MARKER = b"The Code Section is not long enough to encode with some initial skip bytes"
+# Whole-file Archive matches for unusual entry points in the pinned collection.
+# See docs/generated/comparisons/unwrapped_corpus_versions.json. The standalone
+# CLI and installed wheel do not have the rebuild journal or comparison file.
+ARCHIVE_EXECUTABLE_HASHES = frozenset({
+    "2698cd1837aef2ef76e3fe2e48576dcbb556dc43da19ed00fe657ea9225e6af9",  # RiskII.exe
+    "5636639e87864f38057481b5fd2cc32c4b7114a158f7ede4fd5843d1803d9fc6",  # EtchASketch.exe
+    "985f3538cdcd8da5a641b4effab2c01b2a699185f1fbb5bbdb7069449f9e9354",  # CharlottesWeb.exe
+    "bb76020d1715326af8cac7fe983e94462f6c20db3d00e7d1502f1bd198ec32d1",  # Reaxxion.exe
+})
 CODE_CHECK_WINDOW = 0x1000
 MAX_X86_INSTRUCTION_SIZE = 15
 MAX_IMPLAUSIBLE_INSTRUCTION_RATIO = 0.05
@@ -97,6 +107,12 @@ TOP_LEVEL_WRAPPER_SIDECARS = {
 RAW2_FILENAMES = ("RAW_002.wdt", "RAW_002.dat")
 RAW3_FILENAMES = ("RAW_003.wdt", "RAW_003.dat")
 RAW1_FILENAMES = ("RAW_001.exe", "RAW_001.dat")
+# Cash Cow in the Archive.org C bundle omits RAW_002. The corresponding
+# RuTracker launcher supplies an independent whole-file plaintext reference.
+CASH_COW_WRAPPER = "154b575c1ff1f927cedf176678805d2c8d085ece4c62d2d70e60124b63ecfc89"
+CASH_COW_PAYLOAD = "e6ce45541dfce77084181abe34c1121cb77246306cce9fafd03cc513d9c98d65"
+CASH_COW_OUTPUT = "f7c45eff5a486e40814a8d1ca462489d868c1e4b62d7ef2c7bbae068baf99a21"
+CASH_COW_SEED = 0x519783
 PRIMARY_SEED_DEPENDENCY_NAMES = {
     "background.jpg",
     "button_hover.jpg",
@@ -121,6 +137,7 @@ class Strategy:
     output_executable_name: str | None = None
     child_payload: Path | None = None
     config_path: Path | None = None
+    companion_binaries: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -142,12 +159,23 @@ def load_wrapper_scan_module() -> Any:
     return wrapper_versions
 
 
+def validate_output_root(source: Path, output: Path) -> None:
+    source, output = source.resolve(), output.resolve()
+    if output.is_relative_to(source) or source.is_relative_to(output):
+        raise ValueError("extracted and unwrapped trees must be separate")
+
+
 def build_scan(extracted_root: Path, selected_roots: Iterable[str] | None = None) -> dict[str, Any]:
     module = load_wrapper_scan_module()
     wrapper_roots = None
     if selected_roots is not None:
-        wrapper_roots = [(extracted_root / Path(root)).resolve() for root in selected_roots]
-    return module.build_scan(extracted_root, wrapper_roots=wrapper_roots)
+        wrapper_roots = set()
+        for root in selected_roots:
+            target = (extracted_root / root).resolve()
+            if not target.is_relative_to(extracted_root):
+                raise ValueError(f"target outside extracted root: {target}")
+            wrapper_roots.update(module.discover_wrapper_roots(target) or [target])
+    return module.build_scan(extracted_root, wrapper_roots=None if wrapper_roots is None else sorted(wrapper_roots))
 
 
 def choose_static_wrapper(record: dict[str, Any], wrapper_root: Path) -> Path | None:
@@ -240,6 +268,51 @@ def static_output_name(wrapper_binary: Path) -> str:
     return name
 
 
+def choose_integrated_strategy(candidates: list[dict[str, Any]]) -> Strategy | None:
+    # Look past the support EXE (Void War) and prefer the original .BAK
+    # over a repack's modified copy when both share a destination name.
+    games = {}
+    launcher = None
+    for candidate in candidates:
+        if candidate["role"] not in {"top_level_exe", "launcher_bak"}:
+            continue
+        path = repo_root() / candidate["path"]
+        if candidate.get("sha256") == integrated.RECHARGE_LAUNCHER:
+            launcher = path
+        if not candidate["looks_like_wrapper_binary"]:
+            continue
+        name = static_output_name(path).casefold()
+        if name not in games or candidate["role"] == "launcher_bak":
+            games[name] = (path, candidate.get("sha256"))
+    if not games:
+        if launcher or any(c.get("sha256") == integrated.VOID_WAR_LAUNCHER for c in candidates):
+            return Strategy(kind="unsupported", reason="launcher without its game executable")
+        return None
+    if launcher or any(digest in integrated.RECHARGE_GAMES.values() for _, digest in games.values()):
+        if not launcher or {name: digest for name, (_, digest) in games.items()} != integrated.RECHARGE_GAMES:
+            return Strategy(kind="unsupported", reason="incomplete or unrecognized ReCharge game set")
+        first, second = (games[name][0] for name in integrated.RECHARGE_GAMES)
+        return Strategy(
+            kind="integrated",
+            reason="ReCharge launcher with two embedded SDK games",
+            wrapper_binary=first,
+            companion_binaries=(second,),
+            direct_executable=launcher,
+            output_executable_name=launcher.name,
+        )
+    if len(games) != 1:
+        return Strategy(kind="unsupported", reason="ambiguous integrated games")
+    game, digest = next(iter(games.values()))
+    if digest not in integrated.LOADERS:
+        return Strategy(kind="unsupported", reason="unrecognized integrated game executable")
+    return Strategy(
+        kind="integrated",
+        reason="known game with an embedded Reflexive SDK loader",
+        wrapper_binary=game,
+        output_executable_name=static_output_name(game),
+    )
+
+
 def choose_strategy(record: dict[str, Any], wrapper_root: Path) -> Strategy:
     primary = record["primary_wrapper_binary"]
     static_wrapper = choose_static_wrapper(record, wrapper_root)
@@ -247,7 +320,13 @@ def choose_strategy(record: dict[str, Any], wrapper_root: Path) -> Strategy:
     child_payload = choose_child_payload(wrapper_root)
     config_path = choose_config_path(wrapper_root)
 
-    if child_payload is not None and config_path is not None and static_wrapper is not None:
+    if child_payload is not None and static_wrapper is not None:
+        if config_path is None and not (
+            primary is not None
+            and primary.get("sha256") == CASH_COW_WRAPPER
+            and hashlib.sha256(child_payload.read_bytes()).hexdigest() == CASH_COW_PAYLOAD
+        ):
+            return Strategy(kind="unsupported", reason="missing RAW_002 for unknown child payload")
         return Strategy(
             kind="static",
             reason=f"{record['layout_label']} with encrypted child payload",
@@ -257,9 +336,13 @@ def choose_strategy(record: dict[str, Any], wrapper_root: Path) -> Strategy:
             config_path=config_path,
         )
 
-    if direct_executable is not None and (
-        primary is None or str(primary["role"]) == "support_exe" or record["layout_label"] == "dll_only_with_application_dat"
-    ):
+    if child_payload is None and config_path is None:
+        sdk = choose_integrated_strategy(record["binary_candidates"])
+        if sdk is not None:
+            return sdk
+
+    # An unknown top-level SDK game can have a bug reporter or settings utility beside it.
+    if direct_executable is not None and (primary is None or primary["role"] == "support_exe"):
         return Strategy(
             kind="direct",
             reason=f"{record['layout_label']} with a non-wrapper top-level game executable",
@@ -307,6 +390,17 @@ def should_skip_path(path: Path, relative_path: Path, strategy: Strategy, wrappe
         return True
     if path.name.lower() in TOP_LEVEL_WRAPPER_JUNK:
         return True
+    # A repack may contain a modified .exe alongside the known original
+    # .exe.BAK. Never write the prepared image through a hard link to it.
+    if (
+        strategy.wrapper_binary is not None
+        and len(relative_path.parts) == 1
+        and any(
+            path.name.casefold() == static_output_name(binary).casefold()
+            for binary in (strategy.wrapper_binary, *strategy.companion_binaries)
+        )
+    ):
+        return True
     if strategy.kind == "static":
         if is_top_level_wrapper_sidecar(relative_path):
             return True
@@ -317,16 +411,36 @@ def should_skip_path(path: Path, relative_path: Path, strategy: Strategy, wrappe
     return False
 
 
-def copy_support_tree(source_root: Path, dest_root: Path, strategy: Strategy, wrapper_paths: set[Path]) -> None:
-    for path in sorted(source_root.rglob("*")):
-        relative_path = path.relative_to(source_root)
-        if should_skip_path(path, relative_path, strategy, wrapper_paths):
-            continue
-        destination = dest_root / relative_path
-        if path.is_dir():
-            destination.mkdir(parents=True, exist_ok=True)
-        elif path.is_file():
-            hardlink_or_copy(path, destination)
+def copy_support_tree(
+    source_root: Path,
+    dest_root: Path,
+    strategy: Strategy | None,
+    wrapper_paths: set[Path],
+    *,
+    roots: set[Path] | None = None,
+    force: bool = False,
+) -> None:
+    """Keep assets around each wrapper, leaving other game roots to their own recovery."""
+
+    def visit(source: Path, dest: Path) -> None:
+        for path in source.iterdir():
+            if roots and path in roots:
+                continue
+            if strategy is None:
+                if path.name.casefold() == "reflexivearcade":
+                    continue
+            elif should_skip_path(path, path.relative_to(source_root), strategy, wrapper_paths):
+                continue
+            target = dest / path.name
+            if path.is_symlink() or target.is_symlink():
+                raise ValueError(f"unexpected symbolic link while copying {path}")
+            if path.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                visit(path, target)
+            elif path.is_file() and (force or not target.exists()):
+                hardlink_or_copy(path, target)
+
+    visit(source_root, dest_root)
 
 
 def initialize_stream(seed: int) -> tuple[list[int], int, int]:
@@ -392,26 +506,150 @@ def implausible_instruction_ratio(code: bytes, length: int, address: int, image_
         if mnemonic in IMPLAUSIBLE_X86_MNEMONICS or branches_outside_image:
             implausible += 1
 
-    return implausible / total
+    return implausible / total if total else 1.0
 
 
-def verify_native_entry_code(child: bytes, code_start: int, code_length: int) -> float:
+def jumps_to_import(
+    pe: pefile.PE, thunk_rva: int, dll: bytes, name: bytes, *, ordinal: int | None = None
+) -> bool:
+    section = pe.get_section_by_rva(thunk_rva)
+    if section is None or not section.IMAGE_SCN_MEM_EXECUTE:
+        return False
+    thunk = pe.get_data(thunk_rva, 6)
+    if len(thunk) != 6 or thunk[:2] != b"\xff\x25":
+        return False
+    slot = int.from_bytes(thunk[2:], "little")
+    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+    return any(
+        symbol.address == slot and (symbol.name == name or (ordinal is not None and symbol.ordinal == ordinal))
+        for library in getattr(pe, "DIRECTORY_ENTRY_IMPORT", ())
+        if library.dll.lower() == dll
+        for symbol in library.imports
+    )
+
+
+def is_vb6_entry_stub(pe: pefile.PE, entry: bytes) -> bool:
+    # VB executables enter ThunRTMain with a VB5! project header. Data can
+    # follow the call immediately, so decoding past it scores arbitrary bytes.
+    if len(entry) < 10 or entry[0] != 0x68 or entry[5] != 0xE8:
+        return False
+    header = int.from_bytes(entry[1:5], "little") - pe.OPTIONAL_HEADER.ImageBase
+    thunk = pe.OPTIONAL_HEADER.AddressOfEntryPoint + 10 + int.from_bytes(entry[6:10], "little", signed=True)
+    return (pe.get_section_by_rva(header) is not None and pe.get_data(header, 4) == b"VB5!"
+            and jumps_to_import(pe, thunk, b"msvbvm60.dll", b"ThunRTMain", ordinal=100))
+
+
+def is_msvc_seh_entry(pe: pefile.PE, entry: bytes) -> bool:
+    # MSVC installs the previous FS:[0], exception handler, and scope table.
+    # Confirm the two scope callbacks and the imported handler in the PE.
+    if (len(entry) < 29 or not entry.startswith(bytes.fromhex("558bec6aff68")) or entry[10] != 0x68
+            or entry[15:29] != bytes.fromhex("64a1000000005064892500000000")):
+        return False
+    base = pe.OPTIONAL_HEADER.ImageBase
+    scope_rva = int.from_bytes(entry[6:10], "little") - base
+    if pe.get_section_by_rva(scope_rva) is None:
+        return False
+    scope = pe.get_data(scope_rva, 12)
+    if len(scope) != 12 or scope[:4] != b"\xff" * 4:
+        return False
+    for callback in (scope[4:8], scope[8:12]):
+        rva = int.from_bytes(callback, "little") - base
+        section = pe.get_section_by_rva(rva)
+        if section is None or not section.IMAGE_SCN_MEM_EXECUTE or not section.get_data(rva, 1):
+            return False
+    thunk = int.from_bytes(entry[11:15], "little") - base
+    return jumps_to_import(pe, thunk, b"msvcrt.dll", b"_except_handler3")
+
+
+def is_packed_startup(pe: pefile.PE, entry: bytes) -> bool:
+    # These stubs transfer control over inline compressed data. Check both
+    # the recovered instructions and the structure they address.
+    if len(entry) >= 55 and entry.startswith(bytes.fromhex("558becb8fe779f11bbbaed6fab50e800000000582d")):
+        # Thinstall's call/pop obtains EIP, subtracts its own return RVA to
+        # recover the image base, then addresses the first self-modified block.
+        return (
+            int.from_bytes(entry[21:25], "little") == pe.OPTIONAL_HEADER.AddressOfEntryPoint + 19
+            and entry[45] == 0xBD
+            and int.from_bytes(entry[46:50], "little") == pe.OPTIONAL_HEADER.AddressOfEntryPoint + 88
+            and entry[50:55] == bytes.fromhex("03e8817500")
+        )
+    if len(entry) >= 12 and entry[0] == 0x68 and entry[5:12] == bytes.fromhex("e801000000c3c3"):
+        # push target; call ret; ret -> target starts an ASPack 2.x stub.
+        target = int.from_bytes(entry[1:5], "little") - pe.OPTIONAL_HEADER.ImageBase
+        section = pe.get_section_by_rva(target)
+        return bool(
+            section and section.IMAGE_SCN_MEM_EXECUTE
+            and pe.get_data(target, 14) == bytes.fromhex("60e803000000e9eb045d4555c3e8")
+        )
+    if len(entry) >= 95 and entry.startswith(bytes.fromhex("e80000000060e84f000000")) and entry[90] == 0xE8:
+        # call next; pushad; call over 79 bytes of inline data. The next call
+        # targets a loader with an embedded identifier after its instructions.
+        target = pe.OPTIONAL_HEADER.AddressOfEntryPoint + 95 + int.from_bytes(entry[91:95], "little", signed=True)
+        section = pe.get_section_by_rva(target)
+        return bool(section and section.IMAGE_SCN_MEM_EXECUTE and b"HEREISBOOTCODE" in pe.get_data(target, 128))
+    return False
+
+
+def has_startup_calls(pe: pefile.PE, code: bytes, address: int) -> bool:
+    # Delphi entry functions often end in a nonreturning runtime call with
+    # embedded strings immediately after it. Verify the actual startup path:
+    # multiple independent call displacements must resolve to executable code.
+    base = pe.OPTIONAL_HEADER.ImageBase
+    callees = set()
+    decoder = Cs(CS_ARCH_X86, CS_MODE_32)
+    for count, (_, size, mnemonic, operands) in enumerate(decoder.disasm_lite(code[:256], address), 1):
+        if mnemonic in IMPLAUSIBLE_X86_MNEMONICS or mnemonic in {"ret", "jmp", "int3"}:
+            break
+        if (mnemonic == "call" or mnemonic.startswith("j")) and operands.startswith("0x"):
+            target = int(operands, 16)
+            section = pe.get_section_by_rva(target - base)
+            if section is None or not section.IMAGE_SCN_MEM_EXECUTE or not section.get_data(target - base, 1):
+                break
+            if mnemonic == "call" and size == 5:
+                callees.add(target)
+        if count >= 16 and len(callees) >= 4:
+            return True
+    return False
+
+
+def native_entry_evidence(
+    child: bytes, code_start: int, code_length: int, *, reference_sha256: str | None = None
+) -> tuple[float, str]:
     pe = pefile.PE(data=child, fast_load=True)
     try:
         image_base = pe.OPTIONAL_HEADER.ImageBase
         entry_address = image_base + pe.OPTIONAL_HEADER.AddressOfEntryPoint
         image_range = range(image_base, image_base + pe.OPTIONAL_HEADER.SizeOfImage)
+        window = min(code_length, CODE_CHECK_WINDOW)
+        code = child[code_start : code_start + window + MAX_X86_INSTRUCTION_SIZE]
+        ratio = implausible_instruction_ratio(code, window, entry_address, image_range)
+        if ratio <= MAX_IMPLAUSIBLE_INSTRUCTION_RATIO:
+            return ratio, "linear_x86"
+        entry = code[:window]
+        if is_vb6_entry_stub(pe, entry):
+            return ratio, "vb6_entry"
+        if is_msvc_seh_entry(pe, entry):
+            return ratio, "msvc_seh_entry"
+        if is_packed_startup(pe, entry):
+            return ratio, "packed_entry"
+        if has_startup_calls(pe, entry, entry_address):
+            return ratio, "startup_calls"
+        digest = hashlib.sha256(child).hexdigest()
+        if reference_sha256 is not None:
+            if digest == reference_sha256:
+                return ratio, "reference_sha256"
+        elif digest in ARCHIVE_EXECUTABLE_HASHES:
+            return ratio, "archive_sha256"
     finally:
         pe.close()
+    raise RuntimeError(
+        f"decrypted entrypoint code is not plausible x86 ({ratio:.0%} implausible instructions); "
+        "the child payload was decrypted with the wrong key or region"
+    )
 
-    window = min(code_length, CODE_CHECK_WINDOW)
-    code = child[code_start : code_start + window + MAX_X86_INSTRUCTION_SIZE]
-    ratio = implausible_instruction_ratio(code, window, entry_address, image_range)
-    if ratio > MAX_IMPLAUSIBLE_INSTRUCTION_RATIO:
-        raise RuntimeError(
-            f"decrypted entrypoint code is not plausible x86 ({ratio:.0%} implausible instructions); "
-            "the child payload was decrypted with the wrong key or region"
-        )
+
+def verify_native_entry_code(child: bytes, code_start: int, code_length: int) -> float:
+    ratio, _ = native_entry_evidence(child, code_start, code_length)
     return ratio
 
 
@@ -690,47 +928,60 @@ def dotnet_encrypted_region(pe: pefile.PE) -> tuple[int, int]:
     return region_start, region_length
 
 
-def decrypt_empty_config_child(strategy: Strategy) -> tuple[bytes, dict[str, Any]]:
+def decrypt_without_config(
+    strategy: Strategy, *, reference_sha256: str | None = None
+) -> tuple[bytes, dict[str, Any]]:
     assert strategy.child_payload is not None
-    assert strategy.config_path is not None
     assert strategy.wrapper_binary is not None
 
     entry_skip = wrapper_entry_skip(strategy.wrapper_binary)
     child_bytes = bytearray(strategy.child_payload.read_bytes())
+    seed = 0  # Empty RAW_002
+    if strategy.config_path is None:
+        if (
+            hashlib.sha256(strategy.wrapper_binary.read_bytes()).hexdigest() != CASH_COW_WRAPPER
+            or hashlib.sha256(child_bytes).hexdigest() != CASH_COW_PAYLOAD
+        ):
+            raise RuntimeError("unexpected Cash Cow wrapper or payload")
+        seed = CASH_COW_SEED
     pe = pefile.PE(data=bytes(child_bytes), fast_load=True)
     try:
         region_start, region_length = native_encrypted_region(pe, False, entry_skip)
     finally:
         pe.close()
-    decrypted_region = decrypt_with_stream(bytes(child_bytes[region_start : region_start + region_length]), 0)
+    decrypted_region = decrypt_with_stream(bytes(child_bytes[region_start : region_start + region_length]), seed)
     child_bytes[region_start : region_start + region_length] = decrypted_region
+    if strategy.config_path is None and hashlib.sha256(child_bytes).hexdigest() != CASH_COW_OUTPUT:
+        raise RuntimeError("Cash Cow output differs from the independent launcher")
     try:
-        code_check_ratio = verify_native_entry_code(
-            bytes(child_bytes), region_start - entry_skip, region_length + entry_skip
+        code_check_ratio, code_check_method = native_entry_evidence(
+            bytes(child_bytes), region_start - entry_skip, region_length + entry_skip, reference_sha256=reference_sha256
         )
     except RuntimeError as exc:
-        raise RuntimeError(f"empty RAW_002 fallback failed for {strategy.child_payload}: {exc}") from exc
+        raise RuntimeError(f"RAW_002 fallback failed for {strategy.child_payload}: {exc}") from exc
     return bytes(child_bytes), {
         "seed1": None,
-        "seed2": 0,
+        "seed2": seed,
         "dependency_paths": [],
         "child_payload": str(strategy.child_payload),
-        "config_path": str(strategy.config_path),
+        "config_path": str(strategy.config_path) if strategy.config_path else None,
         "entry_skip": entry_skip,
         "region_start": region_start,
         "region_length": region_length,
         "code_check_ratio": code_check_ratio,
-        "config_fallback": "empty_raw_002_seed0_native",
+        "code_check_method": code_check_method,
+        "config_fallback": "cash_cow_repack" if strategy.config_path is None else "empty_raw_002_seed0_native",
     }
 
 
-def decrypt_static_child(wrapper_root: Path, strategy: Strategy) -> tuple[bytes, dict[str, Any]]:
+def decrypt_static_child(
+    wrapper_root: Path, strategy: Strategy, *, reference_sha256: str | None = None
+) -> tuple[bytes, dict[str, Any]]:
     assert strategy.child_payload is not None
-    assert strategy.config_path is not None
     assert strategy.wrapper_binary is not None
 
-    if strategy.config_path.stat().st_size == 0:
-        return decrypt_empty_config_child(strategy)
+    if strategy.config_path is None or strategy.config_path.stat().st_size == 0:
+        return decrypt_without_config(strategy, reference_sha256=reference_sha256)
 
     seed_material = derive_seed_material(
         strategy.config_path,
@@ -758,10 +1009,11 @@ def decrypt_static_child(wrapper_root: Path, strategy: Strategy) -> tuple[bytes,
     decrypted_region = decrypt_with_stream(bytes(child_bytes[region_start : region_start + region_length]), seed2)
     child_bytes[region_start : region_start + region_length] = decrypted_region
     code_check_ratio = None
+    code_check_method = None
     if not is_dotnet:
         try:
-            code_check_ratio = verify_native_entry_code(
-                bytes(child_bytes), region_start - entry_skip, region_length + entry_skip
+            code_check_ratio, code_check_method = native_entry_evidence(
+                bytes(child_bytes), region_start - entry_skip, region_length + entry_skip, reference_sha256=reference_sha256
             )
         except RuntimeError as exc:
             raise RuntimeError(f"static unwrap failed for {strategy.child_payload}: {exc}") from exc
@@ -776,22 +1028,61 @@ def decrypt_static_child(wrapper_root: Path, strategy: Strategy) -> tuple[bytes,
         "region_start": region_start,
         "region_length": region_length,
         "code_check_ratio": code_check_ratio,
+        "code_check_method": code_check_method,
     }
 
 
-def probe_static_child(wrapper_root: Path, strategy: Strategy) -> dict[str, Any]:
-    _, summary = decrypt_static_child(wrapper_root, strategy)
-    return summary
-
-
-def write_static_child(strategy: Strategy, child_bytes: bytes, output_executable: Path) -> None:
+def prepare_executables(
+    wrapper_root: Path, strategy: Strategy, *, reference_sha256: str | None = None
+) -> dict[Path, tuple[bytes, dict[str, Any]]]:
+    """Validate every image in a root before publishing any of them."""
     assert strategy.wrapper_binary is not None
+    if strategy.kind == "integrated":
+        prepared = {
+            path: integrated.prepare(path)
+            for path in (strategy.wrapper_binary, *strategy.companion_binaries)
+        }
+        if strategy.direct_executable is not None:
+            hashes = {path.name.casefold(): info["input_sha256"] for path, (_, info) in prepared.items()}
+            if (
+                hashes != integrated.RECHARGE_GAMES
+                or wrapper_versions.sha256_file(strategy.direct_executable) != integrated.RECHARGE_LAUNCHER
+            ):
+                raise ValueError("ReCharge game set changed during preparation")
+        return prepared
+    if strategy.kind == "static":
+        data, details = decrypt_static_child(wrapper_root, strategy, reference_sha256=reference_sha256)
+        # Betty's Beer Bar and Plummit still call the SDK after RWG decryption.
+        # Validate the complete plaintext image before preparing a second layer.
+        if integrated.has_sdk_imports(data):
+            data, sdk = integrated.prepare_image(data)
+            details["child_code_check_method"] = details["code_check_method"]
+            details.update(sdk)
+        if details.get("config_fallback") == "cash_cow_repack" and not (
+            wrapper_root.parent / "data" / "CashCow.jar"
+        ).is_file():
+            warnings.warn(
+                "Recovered the Cash Cow launcher, but the repack omits data/CashCow.jar. "
+                "Use the original CashCowSetup.exe for the complete game.",
+                stacklevel=2,
+            )
+        return {strategy.wrapper_binary: (data, details)}
+    raise ValueError(f"cannot prepare executable for {strategy.kind}")
+
+
+def write_game_executable(wrapper: Path, child_bytes: bytes, output_executable: Path) -> None:
     output_executable.write_bytes(child_bytes)
 
     try:
-        output_executable.chmod(strategy.wrapper_binary.stat().st_mode)
+        output_executable.chmod(wrapper.stat().st_mode)
     except OSError:
         pass
+
+
+def title_directory(relative_root: Path) -> Path:
+    """Repack bundles add one directory above the title."""
+    bundled = relative_root.parts and relative_root.parts[0].startswith("Reflexive Arcade ")
+    return Path(*relative_root.parts[: 2 if bundled else 1])
 
 
 def materialize_record(
@@ -801,13 +1092,20 @@ def materialize_record(
     force: bool,
     *,
     skip_existing: bool = False,
+    reference_sha256: str | None = None,
+    roots: set[Path] | None = None,
+    single_title: bool = False,
 ) -> dict[str, Any]:
     relative_root = Path(record["root"])
     wrapper_root = extracted_root / relative_root
     destination_root = output_root / relative_root
+    validate_output_root(wrapper_root, destination_root)
+    source, target = wrapper_root.resolve(), destination_root.resolve()
+    if not target.is_relative_to(output_root.resolve()) or not source.is_relative_to(extracted_root.resolve()):
+        raise ValueError("game path outside its root")
     strategy = choose_strategy(record, wrapper_root)
     wrapper_paths = {
-        repo_root() / Path(candidate["path"])
+        wrapper_root / Path(candidate["path"]).name
         for candidate in record["binary_candidates"]
         if candidate["looks_like_wrapper_binary"]
     }
@@ -830,29 +1128,35 @@ def materialize_record(
         if not force:
             raise RuntimeError(f"{destination_root} already exists; pass --force to replace it")
 
-    # Decrypt before touching the destination so a failed unwrap never leaves a tree that looks finished.
-    static_child = decrypt_static_child(wrapper_root, strategy) if strategy.kind == "static" else None
+    # Verify before touching the destination so a failed unwrap never leaves a tree that looks finished.
+    prepared = {}
+    if strategy.kind in {"static", "integrated"}:
+        prepared = prepare_executables(wrapper_root, strategy, reference_sha256=reference_sha256)
 
     if destination_root.exists():
         shutil.rmtree(destination_root)
     destination_root.mkdir(parents=True, exist_ok=True)
-    copy_support_tree(wrapper_root, destination_root, strategy, wrapper_paths)
+    copy_support_tree(wrapper_root, destination_root, strategy, wrapper_paths, roots=roots)
 
-    if static_child is not None:
-        assert strategy.output_executable_name is not None
-        child_bytes, static_summary = static_child
-        output_executable = destination_root / strategy.output_executable_name
-        write_static_child(strategy, child_bytes, output_executable)
-        summary["status"] = "ok"
-        summary["wrapper_binary"] = None if strategy.wrapper_binary is None else str(strategy.wrapper_binary)
-        summary["output_executable"] = str(output_executable)
-        summary.update(static_summary)
-        return summary
+    # Some games keep levels, music and even a launcher beside bin/.
+    if roots and not any(parent in roots for parent in wrapper_root.parents):
+        title = Path(".") if single_title else title_directory(relative_root)
+        if title != relative_root:
+            copy_support_tree(extracted_root / title, output_root / title, None, set(), roots=roots, force=force)
 
-    assert strategy.direct_executable is not None
+    for wrapper, (child_bytes, details) in prepared.items():
+        output_executable = destination_root / static_output_name(wrapper)
+        write_game_executable(wrapper, child_bytes, output_executable)
+        if wrapper == strategy.wrapper_binary:
+            summary["wrapper_binary"] = str(wrapper)
+            summary.update(details)
+    if strategy.companion_binaries:
+        summary["game_binaries"] = [static_output_name(path) for path in prepared]
+    if strategy.direct_executable is not None:
+        summary["direct_executable"] = str(strategy.direct_executable)
+    assert strategy.output_executable_name is not None
     summary["status"] = "ok"
-    summary["output_executable"] = str(destination_root / strategy.direct_executable.name)
-    summary["direct_executable"] = str(strategy.direct_executable)
+    summary["output_executable"] = str(destination_root / strategy.output_executable_name)
     return summary
 
 
@@ -891,27 +1195,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def normalize_target(target: str, extracted_root: Path) -> str:
-    path = Path(target)
-    if path.is_absolute():
-        return str(path.resolve().relative_to(extracted_root))
-    return str(path)
+    path = (extracted_root / target).resolve()
+    relative = path.relative_to(extracted_root)
+    if not path.is_dir():
+        raise ValueError(f"expected an extracted game directory: {path}")
+    return str(relative)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     extracted_root = args.extracted_root.resolve()
     output_root = args.output_root.resolve() if args.output_root else default_output_root(extracted_root)
+    validate_output_root(extracted_root, output_root)
     selected = {normalize_target(target, extracted_root) for target in args.targets} if args.targets else None
-    inventory = build_scan(extracted_root, selected)
+    # Scan the enclosing title even when only its nested game was requested.
+    # Otherwise a forced update can copy the original outer launcher over a
+    # recovered one as a sibling asset (Gekko Mahjong/Data/System).
+    titles = {str(title_directory(Path(target))) for target in selected} if selected else None
+    inventory = build_scan(extracted_root, titles)
     records = effective_records(inventory["roots"])
-    if selected is not None:
-        records = [record for record in records if record["root"] in selected]
+    roots = {extracted_root / record["root"] for record in records}
 
     successes = 0
     unsupported: list[dict[str, Any]] = []
 
     for record in records:
-        summary = materialize_record(record, extracted_root, output_root, args.force)
+        if selected and not any(Path(record["root"]).is_relative_to(target) for target in selected):
+            continue
+        summary = materialize_record(record, extracted_root, output_root, args.force, roots=roots)
         if summary["status"] == "unsupported":
             unsupported.append(summary)
             print(f"UNSUPPORTED {summary['root']}: {summary['reason']}")

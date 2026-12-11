@@ -5,7 +5,7 @@ Game preservation toolkit for [Reflexive Arcade](https://en.wikipedia.org/wiki/R
 This project provides tools to make those games playable again:
 
 - Recovered RSA key material for 1,653 Reflexive titles
-- A static unwrapper that extracts bare game executables from Reflexive wrappers
+- An unwrapper that recovers game executables and supports games with an embedded Reflexive SDK
 - An exe patcher that bypasses the registration shell in-place
 - A keygen that generates valid registration and unlock codes
 
@@ -85,13 +85,13 @@ reflexive keygen EAYO-6RIG-MYJ1-1 --all --reg-out keys.reg
 
 ### Unwrap a game executable
 
-Strip the Reflexive wrapper to recover the original game exe. This is the cleanest approach — the output is the bare game with no wrapper code left:
+Use a separate output directory for recovered games. You can name a title or omit the last argument to process the entire extracted collection.
 
-```
-reflexive unwrap --extracted-root path/to/extracted/corpus "Game Name"
+```sh
+reflexive unwrap --extracted-root path/to/extracted --output-root path/to/games "Game Name"
 ```
 
-Note that some games integrate the Reflexive binding layer right into the main game exe, so this method will not work for them.
+The unwrapper decrypts a child payload when one exists and keeps an existing standalone game when possible. For known builds with the SDK inside the game, it replaces the SDK loader in the output copy with local callbacks. Unrecognized integrated builds remain unsupported. Keep the original installers for preservation.
 
 ### Patch a wrapper exe
 
@@ -103,18 +103,24 @@ reflexive patch path/to/game.exe
 
 ## Coverage
 
-From the RuTracker corpus, which is the main source this project targets:
+The December 2026 rebuild recovered executables for **1,697 of 1,697 effective roots** in all 1,696 pinned RuTracker installers. Gekko Mahjong contains two roots.
 
-- `1661 / 1697` wrapper roots statically unwrapped
-- `1653` branded key rows recovered and available to `keygen`
-- `36` unwrap roots still unsupported
-- `12` likely integrated main-exe wrappers identified
-- `0` execution errors in the unwrapper sweep
+| Recovery method | Roots |
+| --- | ---: |
+| Decrypted child payload | 1,615 |
+| Standalone executable | 47 |
+| Embedded SDK without a separate payload | 35 |
+
+Two of the decrypted payloads, Betty’s Beer Bar and Plummit, also need local SDK callbacks. The [per-root manifest](docs/generated/rutracker/executable_recovery.csv) includes the launch target and SHA-256 for each game.
+
+These counts measure executable recovery. Gameplay, game-specific dependencies and registration-code coverage are separate. The keygen catalog contains 1,653 branded rows.
+
+See [verification and limitations](docs/notes/executable_recovery.md) and the [changed builds and SHA-256 hashes](docs/generated/comparisons/recovery_changes.csv) for both collections.
 
 ## Technical notes
 
 - [Embedded key reconstruction](docs/notes/embedded_key_reconstruction.md) — how branded RSA keys are recovered from shipped DLLs
 - [Keygen internals](docs/notes/listkg_keygen.md) — how the registration and unlock code generation works
-- [Integrated wrappers report](docs/generated/rutracker/integrated_wrappers.md) — titles where the Reflexive binding layer appears to be fused into the main exe
+- [Historical integrated wrappers report](docs/generated/rutracker/integrated_wrappers.md) — titles where the Reflexive binding layer appears to be fused into the main exe
 - [Generated reports](docs/generated/index.md) — machine-generated analysis of the wrapped game corpora
 - [Provenance](docs/provenance/index.md) — source records and historical context

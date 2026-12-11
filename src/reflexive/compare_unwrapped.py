@@ -159,7 +159,7 @@ def extract_version_info(path: Path) -> tuple[int | None, dict[str, str]]:
 
 def executable_records(root: Path) -> list[ExeRecord]:
     records: list[ExeRecord] = []
-    for path in sorted(root.rglob("*.exe")):
+    for path in sorted(root.rglob("*.exe", case_sensitive=False)):
         if not path.is_file() or path.name.lower() in SKIP_EXE_NAMES:
             continue
         timestamp, version_info = extract_version_info(path)

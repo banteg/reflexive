@@ -11,7 +11,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from . import key_inventory, unwrap, wrapper_versions
+from . import integrated, key_inventory, unwrap, wrapper_versions
 from .source_layout import display_path, infer_source_id_from_extracted_root, repo_root, source_label
 
 
@@ -29,9 +29,17 @@ def default_json_path(source_id: str) -> Path:
     return repo_root() / "docs" / "generated" / source_id / "integrated_wrappers.json"
 
 
-def structural_candidate(record: dict[str, Any], wrapper_root: Path) -> tuple[bool, list[str]]:
+def structural_candidate(
+    record: dict[str, Any], wrapper_root: Path, strategy: unwrap.Strategy | None = None
+) -> tuple[bool, list[str]]:
     reasons: list[str] = []
-    strategy = unwrap.choose_strategy(record, wrapper_root)
+    strategy = strategy or unwrap.choose_strategy(record, wrapper_root)
+    if strategy.kind == "integrated":
+        return True, []
+    if strategy.kind == "static" and strategy.child_payload is not None:
+        # The SDK names remain readable outside the encrypted entry region.
+        if integrated.has_sdk_imports(strategy.child_payload.read_bytes()):
+            return True, []
     if strategy.kind != "unsupported":
         reasons.append(f"strategy={strategy.kind}")
 
@@ -131,13 +139,14 @@ def build_report(extracted_root: Path) -> dict[str, Any]:
 
     for record in effective_records:
         wrapper_root = extracted_root / record["root"]
-        is_candidate, exclusion_reasons = structural_candidate(record, wrapper_root)
+        strategy = unwrap.choose_strategy(record, wrapper_root)
+        is_candidate, exclusion_reasons = structural_candidate(record, wrapper_root, strategy)
         if not is_candidate:
             continue
 
         primary = record["primary_wrapper_binary"]
         assert primary is not None
-        exe_path = repo_root() / Path(primary["path"])
+        exe_path = strategy.child_payload or strategy.wrapper_binary or repo_root() / Path(primary["path"])
         binding = scan_binding_signals(exe_path)
         support = scan_support_dll(wrapper_root)
 
@@ -154,8 +163,11 @@ def build_report(extracted_root: Path) -> dict[str, Any]:
             {
                 "root": str(record["root"]),
                 "layout_label": str(record["layout_label"]),
-                "primary_executable_path": primary["path"],
+                "primary_executable_path": display_path(exe_path),
+                "launch_executable": strategy.output_executable_name,
+                "companion_executables": [display_path(path) for path in strategy.companion_binaries],
                 "binding": binding,
+                "strategy": strategy.kind,
                 "support_dll": support,
                 "candidate_exclusion_reasons": exclusion_reasons,
                 "top_level_executables": [
@@ -170,9 +182,9 @@ def build_report(extracted_root: Path) -> dict[str, Any]:
     uncertain_roots = [entry for entry in roots if not entry["binding"]["likely_integrated"]]
 
     methodology = {
-        "structural_filter": "Select effective unwrap roots where the unwrapper has no safe strategy, the primary wrapper binary is the top-level EXE, there is no Reflexive helper EXE, no launcher .exe.BAK, no encrypted child payload, and no RAW_002 wrapper config.",
-        "binding_filter": "Treat the top-level EXE as an integrated Reflexive wrapper when it carries either a direct Reflexive binding reference (ReflexiveArcade.dll plus one or more radll_* export-name strings) or the stronger dynamic-loader pattern that also references LoadLibrary* and GetProcAddress.",
-        "interpretation": "These roots are not peelable classic wrappers; the game executable itself appears to host the Reflexive binding layer.",
+        "structural_filter": "Inspect known integrated builds, original .BAK files, games beside helpers and child payloads with visible SDK bindings. Also inspect unsupported top-level EXEs without a helper, backup, encrypted child or RAW_002 config.",
+        "binding_filter": "Look for ReflexiveArcade.dll and radll_* export names in the game image. Dynamic loaders also reference LoadLibrary* and GetProcAddress.",
+        "interpretation": "The game executable hosts the Reflexive binding layer. Recovery requires an exact match to a supported build.",
     }
     if source_id is not None:
         methodology["source"] = source_label(source_id)
@@ -196,8 +208,8 @@ def build_report(extracted_root: Path) -> dict[str, Any]:
 
 def render_root_table(roots: list[dict[str, Any]]) -> list[str]:
     lines = [
-        "| Root | Layout | Main EXE | Binding | App ID | Rev | radll_* |",
-        "| --- | --- | --- | --- | ---: | --- | ---: |",
+        "| Root | Strategy | Layout | SDK image | Binding | App ID | Rev | radll_* |",
+        "| --- | --- | --- | --- | --- | ---: | --- | ---: |",
     ]
     for item in roots:
         binding = item["binding"]
@@ -205,7 +217,7 @@ def render_root_table(roots: list[dict[str, Any]]) -> list[str]:
         app_id = "-" if support["app_id"] is None else str(support["app_id"])
         revision = "-" if support["key_revision"] is None else f"`{support['key_revision']}`"
         lines.append(
-            f"| `{item['root']}` | `{item['layout_label']}` | `{Path(item['primary_executable_path']).name}` | `{binding['binding_mode']}` | {app_id} | {revision} | {binding['radll_export_count']} |"
+            f"| `{item['root']}` | `{item['strategy']}` | `{item['layout_label']}` | `{Path(item['primary_executable_path']).name}` | `{binding['binding_mode']}` | {app_id} | {revision} | {binding['radll_export_count']} |"
         )
     return lines
 

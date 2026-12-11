@@ -25,7 +25,7 @@ WRAPPER_MARKERS = {
     "has_wrapper_load_error": b"The ReflexiveArcade.dll file could not be loaded",
 }
 BUILD_STRING_RE = re.compile(rb"Build\s+(\d{2,4})\x00")
-SKIP_EXE_NAMES = {"ReflexiveArcade.exe", "unins000.exe"}
+SKIP_EXE_NAMES = {"reflexivearcade.exe", "unins000.exe"}
 DLL_MAJOR_BY_SECTION_HASH = {
     (
         "d8a3dbb9bc2bb23c02c9f435424adfc4810c302248440a98c7ffb7b44f441ddb",
@@ -170,8 +170,8 @@ def support_dll_record(path: Path) -> dict[str, object]:
 def top_level_executable_candidates(wrapper_root: Path) -> list[Path]:
     return sorted(
         path
-        for path in wrapper_root.glob("*.exe")
-        if path.name not in SKIP_EXE_NAMES
+        for path in wrapper_root.glob("*.exe", case_sensitive=False)
+        if path.is_file() and path.name.casefold() not in SKIP_EXE_NAMES
     )
 
 
@@ -194,11 +194,19 @@ def build_record(wrapper_root: Path, extracted_root: Path) -> dict[str, object]:
     if support_exe.is_file():
         candidates.append(scan_binary(support_exe, "support_exe"))
 
-    for path in sorted(wrapper_root.glob("*.exe.BAK")):
+    for path in sorted(wrapper_root.glob("*.exe.BAK", case_sensitive=False)):
         candidates.append(scan_binary(path, "launcher_bak"))
 
     for path in top_level_executable_candidates(wrapper_root):
-        candidates.append(scan_binary(path, "top_level_exe"))
+        try:
+            candidates.append(scan_binary(path, "top_level_exe"))
+        except pefile.PEFormatError:
+            # Risk II also ships a DOS FAKECD.EXE. Retain non-PE utilities
+            # as ordinary assets, while still surfacing damaged wrappers.
+            data = path.read_bytes()
+            if any(marker in data for marker in WRAPPER_MARKERS.values()):
+                raise
+            record["notes"].append(f"non_pe_executable={path.name}")
 
     record["binary_candidates"] = candidates
     primary = choose_primary_wrapper_binary(candidates)
