@@ -39,18 +39,20 @@ Download a single original Reflexive installer from the mirror:
 reflexive download "Air Strike 2"
 ```
 
+The `output=` line gives the absolute installer path. You can copy that path into `reflexive extract` in quotes. For a bare filename, extraction checks the current directory first, then the default download directory.
+
 A torrent is also available if you want the full installer corpus in one go.
 
 Extract a single installer into an installed game tree:
 
 ```
-reflexive extract AlienShooterSetup.exe
+reflexive extract AirStrike2Setup.exe
 ```
 
 Extract and unwrap in one step:
 
 ```
-reflexive extract AlienShooterSetup.exe --unwrap
+reflexive extract AirStrike2Setup.exe --unwrap
 ```
 
 Extract the entire corpus:

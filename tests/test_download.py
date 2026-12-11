@@ -78,3 +78,34 @@ def test_load_manifest_records_reads_titles(tmp_path: Path) -> None:
     records = download.load_manifest_records(manifest_path)
 
     assert records[0].title == "Around 3D"
+
+
+def test_download_output_works_from_another_directory(tmp_path, monkeypatch, capsys):
+    from reflexive import cli, extract_rutracker_installer, source_layout
+
+    install = tmp_path / "tool install"
+    monkeypatch.setattr(source_layout, "repo_root", lambda: install)
+    monkeypatch.chdir(tmp_path)
+    payload = b"installer"
+    record = download.InstallerRecord("SampleSetup.exe", len(payload), hashlib.sha256(payload).hexdigest(), "Sample")
+    monkeypatch.setattr(download, "load_manifest_records", lambda path: [record])
+    monkeypatch.setattr(download.urllib.request, "urlopen", lambda request: DummyResponse(payload))
+    assert cli.main(["download", "Sample"]) == 0
+    fields = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+    output = Path(fields["output"])
+    assert output.is_absolute()
+    assert output.read_bytes() == payload
+
+    seen = []
+    monkeypatch.setattr(extract_rutracker_installer, "extract_installer", lambda path, *a, **kw: seen.append(path))
+    for name in (fields["output"], record.file_name, str(output.relative_to(install))):
+        assert cli.main(["extract", name]) == 0
+        assert seen.pop() == output
+
+    local = tmp_path / record.file_name
+    local.write_bytes(b"other build")
+    assert cli.main(["extract", record.file_name]) == 0
+    assert seen.pop() == local
+    missing = Path("other") / record.file_name
+    assert cli.main(["extract", str(missing)]) == 0
+    assert seen.pop() == tmp_path / missing

@@ -47,6 +47,17 @@ def default_rutracker_source_root() -> Path:
     return source_source_root("rutracker")
 
 
+def resolve_installer_path(path: Path) -> Path:
+    """Prefer the caller's file, then look up bare download names and old CLI output."""
+    local = path.resolve()
+    if path.is_absolute() or path.exists() or path.is_symlink():
+        return local
+    if path.parent not in (Path("."), Path("artifacts/sources/rutracker")):
+        return local
+    downloaded = default_rutracker_source_root() / path.name
+    return downloaded.resolve() if downloaded.is_file() else local
+
+
 def default_rutracker_unwrapped_root() -> Path:
     return source_unwrapped_root("rutracker")
 
@@ -457,7 +468,7 @@ def parse_args() -> argparse.Namespace:
         nargs="?",
         type=Path,
         help=(
-            "Single mode: path to the outer RuTracker setup executable. "
+            "Single mode: setup EXE path or filename from reflexive download. "
             "Batch mode (--all): directory containing the RuTracker installer corpus."
         ),
     )
@@ -550,7 +561,7 @@ def main() -> int:
         else:
             if args.input_path is None:
                 raise ValueError("missing installer path; pass a setup EXE or use --all")
-            installer_path = args.input_path.resolve()
+            installer_path = resolve_installer_path(args.input_path)
             if installer_path.is_dir():
                 raise ValueError(f"expected a setup EXE, got directory: {installer_path}")
             directory = installer_directory(installer_path, archive_titles, metadata_titles)

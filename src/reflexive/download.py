@@ -9,7 +9,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from .source_layout import display_path, source_root as source_source_root
+from .source_layout import source_root as source_source_root
 from .title_metadata import normalize_title_key
 
 
@@ -101,7 +101,7 @@ def download_record(
         if existing_size == record.size_bytes and existing_sha256 == record.sha256:
             return "already_present"
         if not force:
-            raise FileExistsError(f"{display_path(output_path)} exists but does not match the expected installer; pass --force")
+            raise FileExistsError(f"{output_path} exists but does not match the expected installer; pass --force")
         output_path.unlink()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"title={record.title}")
     print(f"file_name={record.file_name}")
     print(f"url={urllib.parse.urljoin(args.base_url, urllib.parse.quote(record.file_name))}")
-    print(f"output={display_path(output_path)}")
+    print(f"output={output_path}")
     print(f"size_bytes={record.size_bytes}")
     print(f"sha256={record.sha256}")
     print(f"status={status}")
