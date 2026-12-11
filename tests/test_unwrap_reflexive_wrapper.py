@@ -630,3 +630,27 @@ def test_forced_nested_selection_preserves_the_recovered_outer_game(tmp_path):
     assert (out / "Game/game.exe").read_bytes() == plain
     assert (out / "Game/save.dat").read_bytes() == b"saved"
     assert not (out / "Game/game.RWG").exists()
+
+
+@pytest.mark.parametrize("name", ["RAW_001.exe", "RAW_001.dat", "game.RWG"])
+def test_inspect_locates_child_and_decodes_config_without_writing(tmp_path, capsys, name):
+    import json
+    from reflexive.cli import main
+
+    root, strategy, _ = write_wrapped_game(tmp_path, wrapper_skips_entry=False, payload_skip=0)
+    strategy.wrapper_binary.write_bytes(build_pe(x86_code(4), 0) + b"radll_Initialize\0")
+    strategy.child_payload.rename(root / name)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert main(["inspect", str(root)]) == 0
+    [report] = json.loads(capsys.readouterr().out)
+    assert report["child_payload"] == str(root / name)
+    assert report["config_path"] == str(strategy.config_path)
+    assert report["config"] == MODULE.parse_config(CONFIG_TEXT)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+def test_inspect_requires_original_tree(tmp_path, capsys):
+    from reflexive.cli import main
+
+    assert main(["inspect", str(tmp_path)]) == 2
+    assert "no wrapper found" in capsys.readouterr().err
