@@ -1079,6 +1079,12 @@ def write_game_executable(wrapper: Path, child_bytes: bytes, output_executable: 
         pass
 
 
+def title_directory(relative_root: Path) -> Path:
+    """Repack bundles add one directory above the title."""
+    bundled = relative_root.parts and relative_root.parts[0].startswith("Reflexive Arcade ")
+    return Path(*relative_root.parts[: 2 if bundled else 1])
+
+
 def materialize_record(
     record: dict[str, Any],
     extracted_root: Path,
@@ -1132,13 +1138,9 @@ def materialize_record(
     destination_root.mkdir(parents=True, exist_ok=True)
     copy_support_tree(wrapper_root, destination_root, strategy, wrapper_paths, roots=roots)
 
-    # Some games keep levels, music and even a launcher beside bin/. A
-    # repack has one extra bundle directory above each title.
+    # Some games keep levels, music and even a launcher beside bin/.
     if roots and not any(parent in roots for parent in wrapper_root.parents):
-        depth = 0 if single_title else 1
-        if not single_title and relative_root.parts and relative_root.parts[0].startswith("Reflexive Arcade "):
-            depth = 2
-        title = Path(*relative_root.parts[:depth])
+        title = Path(".") if single_title else title_directory(relative_root)
         if title != relative_root:
             copy_support_tree(extracted_root / title, output_root / title, None, set(), roots=roots, force=force)
 
@@ -1193,10 +1195,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def normalize_target(target: str, extracted_root: Path) -> str:
-    path = Path(target)
-    if path.is_absolute():
-        return str(path.resolve().relative_to(extracted_root))
-    return str(path)
+    path = (extracted_root / target).resolve()
+    relative = path.relative_to(extracted_root)
+    if not path.is_dir():
+        raise ValueError(f"expected an extracted game directory: {path}")
+    return str(relative)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1205,7 +1208,11 @@ def main(argv: list[str] | None = None) -> int:
     output_root = args.output_root.resolve() if args.output_root else default_output_root(extracted_root)
     validate_output_root(extracted_root, output_root)
     selected = {normalize_target(target, extracted_root) for target in args.targets} if args.targets else None
-    inventory = build_scan(extracted_root, selected)
+    # Scan the enclosing title even when only its nested game was requested.
+    # Otherwise a forced update can copy the original outer launcher over a
+    # recovered one as a sibling asset (Gekko Mahjong/Data/System).
+    titles = {str(title_directory(Path(target))) for target in selected} if selected else None
+    inventory = build_scan(extracted_root, titles)
     records = effective_records(inventory["roots"])
     roots = {extracted_root / record["root"] for record in records}
 
@@ -1213,6 +1220,8 @@ def main(argv: list[str] | None = None) -> int:
     unsupported: list[dict[str, Any]] = []
 
     for record in records:
+        if selected and not any(Path(record["root"]).is_relative_to(target) for target in selected):
+            continue
         summary = materialize_record(record, extracted_root, output_root, args.force, roots=roots)
         if summary["status"] == "unsupported":
             unsupported.append(summary)

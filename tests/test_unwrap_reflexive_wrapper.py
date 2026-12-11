@@ -612,3 +612,21 @@ def test_selected_parent_recovers_nested_root_and_sibling_assets_only(tmp_path):
     assert (out / "Game/data/level").read_bytes() == b"level"
     assert not (out / "Unrelated").exists()
     assert not (out / "Game/bin/ReflexiveArcade").exists()
+
+
+def test_forced_nested_selection_preserves_the_recovered_outer_game(tmp_path):
+    source = tmp_path / "source"
+    outer, outer_strategy, plain = write_wrapped_game(source, wrapper_skips_entry=False, payload_skip=0)
+    inner, inner_strategy, _ = write_wrapped_game(outer / "Data", wrapper_skips_entry=False, payload_skip=0)
+    for strategy in (outer_strategy, inner_strategy):
+        strategy.wrapper_binary.write_bytes(build_pe(x86_code(4), 0) + b"radll_Initialize\0")
+    out = tmp_path / "out"
+    args = ["--extracted-root", str(source), "--output-root", str(out)]
+    assert MODULE.main([*args, "Game"]) == 0
+    (out / "Game/save.dat").write_bytes(b"saved")
+    (out / "Game/Data/Game/game.exe").unlink()
+    assert MODULE.main([*args, "--force", str(inner)]) == 0
+    assert (out / "Game/Data/Game/game.exe").read_bytes() == plain
+    assert (out / "Game/game.exe").read_bytes() == plain
+    assert (out / "Game/save.dat").read_bytes() == b"saved"
+    assert not (out / "Game/game.RWG").exists()
