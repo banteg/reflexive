@@ -97,6 +97,24 @@ Knowing a single product is sufficient to derive unlock codes for the entire col
 reflexive keygen EAYO-6RIG-MYJ1-1 --all --reg-out keys.reg
 ```
 
+### Legacy product IDs
+
+For a product ID starting with `3` or `A`, use `--identify` to check its checksum and read the game and channel IDs.
+
+```sh
+reflexive keygen --identify 3186-1100-5068-2039-9784-1
+reflexive keygen --identify A132-0063-4366-1720-0805-9
+```
+
+These examples identify Varmintz Deluxe (game 175, channel 0) and Super Collapse 3 (game 568, channel 21795). Only E-type IDs support registration-code generation. If you have the original installer you can recover a separate game tree without an unlock code.
+
+```sh
+reflexive extract VarmintzSetup.exe --unwrap --unwrapped-root games
+reflexive extract SuperCollapse3Setup.exe --unwrap --unwrapped-root games
+```
+
+Use the installer path for your release. See the [build and hash comparisons](docs/notes/listkg_keygen.md#recovery-checks) for the tested versions.
+
 ### Unwrap a game executable
 
 Use a separate output directory for recovered games. You can name a title or omit the last argument to process the entire extracted collection.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -76,6 +77,17 @@ class ProductCodeData:
 
 
 @dataclass
+class NumericProductID:
+    normalized_code: str
+    game_id: int
+    channel_id: int
+
+    @property
+    def family(self) -> str:
+        return "A" if self.normalized_code.startswith("A") else "numeric-3"
+
+
+@dataclass
 class GeneratedKey:
     game_id: int
     game_name: str
@@ -146,14 +158,18 @@ def encode_payload_integer(value: int) -> str:
     return "".join(reversed(chars))
 
 
-def decode_game_id(prefix: str) -> int:
+def decode_base9(digits: str) -> int:
     total = 0
-    for ch in prefix[:6]:
+    for ch in digits:
         digit = ord(ch) - ord("1")
         if digit < 0 or digit > 8:
-            raise ValueError(f"invalid base-9 digit in game id: {ch!r}")
+            raise ValueError(f"invalid base-9 digit: {ch!r}")
         total = total * 9 + digit
     return total
+
+
+def decode_game_id(prefix: str) -> int:
+    return decode_base9(prefix[:6])
 
 
 def encode_base9(value: int, width: int | None = None) -> str:
@@ -200,10 +216,30 @@ def encode_group_value(value: int) -> str:
     return encode_base9(value, width=4)
 
 
-def parse_product_code(raw_code: str) -> ProductCodeData:
+def parse_numeric_product_id(normalized: str) -> NumericProductID:
+    if not re.fullmatch(r"[3A][0-9]{7,}", normalized):
+        raise ValueError("expected a 3 or A prefix followed by decimal digits")
+
+    # The launcher adds adjacent digits from right to left, keeping both ends.
+    middle = "".join(str((ord(a) - ord(b)) % 10) for a, b in zip(normalized[1:-1], normalized[2:]))
+    decoded = normalized[0] + middle + normalized[-1]
+    body, checksum = decoded[:-2], decoded[-2:]
+    if checksum != f"{crc32_text(body) % 100:02d}":
+        raise ValueError("numeric product ID checksum mismatch")
+
+    # Two catalog fields, four-digit machine groups and an optional status field.
+    fields = re.fullmatch(r"[3A]([1-9]{1,11})0([1-9]{1,11})0(?:[1-9]{4})*0[1-9]{0,11}", body)
+    if fields is None:
+        raise ValueError("invalid numeric product ID fields")
+    return NumericProductID(normalized, decode_base9(fields[1]), decode_base9(fields[2]))
+
+
+def parse_product_code(raw_code: str) -> ProductCodeData | NumericProductID:
     normalized = normalize_product_code(raw_code)
+    if normalized.startswith(("3", "A")):
+        return parse_numeric_product_id(normalized)
     if len(normalized) < 6 or not normalized.startswith("E"):
-        raise ValueError("expected an E-type Reflexive product code")
+        raise ValueError("expected an E-type product code or a legacy product ID starting with 3 or A")
 
     payload = normalized[2:-2]
     if not payload:
@@ -359,7 +395,8 @@ def render_reg(entries: Iterable[GeneratedKey]) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Pure-Python fallback for russiankid's Reflexive Arcade keygen.")
-    parser.add_argument("product_code", nargs="?", help="E-type Reflexive product code")
+    parser.add_argument("product_code", nargs="?", help="E-type product code or legacy product ID starting with 3 or A")
+    parser.add_argument("--identify", action="store_true", help="identify the product without generating registration material")
     parser.add_argument("--list-path", type=Path, default=DEFAULT_LIST_PATH, help="path to list.txt")
     parser.add_argument("--all", action="store_true", help="generate keys for every game in list.txt using the product code's registration groups")
     parser.add_argument("--json", action="store_true", help="emit JSON")
@@ -377,7 +414,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    entries = load_entries(args.list_path.resolve())
+    if args.identify and (args.synthesize or args.all or args.reg_out):
+        raise SystemExit("--identify cannot be combined with --synthesize, --all or --reg-out")
 
     if args.synthesize:
         if args.game_id is None or not args.groups:
@@ -389,7 +427,37 @@ def main() -> int:
     if not args.product_code:
         raise SystemExit("product_code is required unless --synthesize is used")
 
-    product = parse_product_code(args.product_code)
+    try:
+        product = parse_product_code(args.product_code)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    entries = load_entries(args.list_path.resolve())
+    entry = entries.get(product.game_id)
+    if args.identify:
+        info = {
+            "family": product.family if isinstance(product, NumericProductID) else "E",
+            "game_id": product.game_id,
+            "game_name": entry.name if entry else None,
+        }
+        if isinstance(product, NumericProductID):
+            info["channel_id"] = product.channel_id
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            for field, value in info.items():
+                print(f"{field}={value if value is not None else '(unknown)'}")
+        return 0
+
+    if isinstance(product, NumericProductID):
+        title = f" ({entry.name})" if entry else ""
+        kind = "A-type" if product.family == "A" else "numeric"
+        raise SystemExit(
+            f"Legacy {kind} product ID for game {product.game_id}{title}, channel {product.channel_id}. "
+            "Registration generation is unsupported for this family. "
+            "Use --identify to inspect the ID. To recover the game from an original installer, "
+            "try reflexive extract GameSetup.exe --unwrap with your installer path."
+        )
 
     if args.all:
         generated = [generate_for_entry(entry, product.group_values) for entry in entries.values()]
@@ -403,7 +471,6 @@ def main() -> int:
             print(f"games={len(generated)}")
         return 0
 
-    entry = entries.get(product.game_id)
     if entry is None:
         raise SystemExit(f"unknown game id: {product.game_id}")
 
