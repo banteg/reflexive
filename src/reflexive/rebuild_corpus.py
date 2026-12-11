@@ -19,9 +19,20 @@ from pathlib import Path
 
 import pefile
 
-from . import unwrap
+from . import integrated, unwrap
 from .extract_rutracker_installer import extract_installer, normalize_title
 from .source_layout import repo_root
+
+
+def incomplete_recovery(row: dict) -> bool:
+    """The old direct strategy retained these front ends without their games."""
+    if row["status"] == "unsupported":
+        return True
+    return row["status"] == "published" and any(
+        item["strategy"] == "direct"
+        and item["sha256"] in {integrated.RECHARGE_LAUNCHER, integrated.VOID_WAR_LAUNCHER}
+        for item in row["outputs"]
+    )
 
 
 def file_digest(path: Path) -> str:
@@ -204,6 +215,11 @@ def rebuild_one(job, source: Path, destination: Path, reference=None):
                 method = result.get("code_check_method")
                 if method:
                     state["outputs"][-1]["validation"] = method
+                if result.get("game_binaries"):
+                    state["outputs"][-1]["game_binaries"] = {
+                        (rel / name).as_posix(): file_digest(parent / rel / name)
+                        for name in result["game_binaries"]
+                    }
                 if method == "reference_sha256":
                     if state["outputs"][-1]["sha256"] != reference["sha256"]:
                         raise ValueError(
@@ -226,10 +242,10 @@ def rebuild_one(job, source: Path, destination: Path, reference=None):
                 if rel not in effective and support.is_dir():
                     shutil.rmtree(support)
             for entry in state["outputs"]:
-                if file_digest(raw / entry["rel_path"]) != entry["sha256"]:
-                    raise ValueError(
-                        f"game missing after composing nested roots: {entry['rel_path']}"
-                    )
+                binaries = {entry["rel_path"]: entry["sha256"], **entry.get("game_binaries", {})}
+                for path, digest in binaries.items():
+                    if file_digest(raw / path) != digest:
+                        raise ValueError(f"game missing after composing nested roots: {path}")
             state.update(tree_digest(raw))
             publish(raw, destination / job["root"])
             state["status"] = "published"
@@ -478,6 +494,11 @@ def main():
         help="retry just the failed installers from a completed pass after fixing an extractor",
     )
     modes.add_argument(
+        "--retry-incomplete",
+        action="store_true",
+        help="retry unsupported installers and the two known launcher-only outputs in a completed pass",
+    )
+    modes.add_argument(
         "--verify",
         action="store_true",
         help="read back and verify all installers and resulting unwrapped or retained raw trees",
@@ -529,6 +550,7 @@ def main():
         if journal.exists() and not (
             args.resume
             or args.retry_failed
+            or args.retry_incomplete
             or args.retain_exceptions
             or args.quarantine_old
             or args.verify
@@ -537,7 +559,7 @@ def main():
         completed = previous_results(journal, repair=not args.verify)
         if args.retain_exceptions:
             return finish_retention(args, jobs, source, destination, journal, completed)
-        if (args.retry_failed or args.quarantine_old or args.verify) and set(
+        if (args.retry_failed or args.retry_incomplete or args.quarantine_old or args.verify) and set(
             completed
         ) != {job["file_name"] for job in jobs}:
             parser.error("this mode requires a completed attempt for every installer")
@@ -594,6 +616,20 @@ def main():
         pending = []
         for job in jobs:
             prior = completed.get(job["file_name"], {})
+            if args.retry_incomplete:
+                if any(prior.get(key) != value for key, value in job.items()):
+                    parser.error(f"journal does not match pinned job: {job['file_name']}")
+                if incomplete_recovery(prior):
+                    existing = destination / job["root"]
+                    if existing.exists() and (
+                        prior["status"] != "published"
+                        or tree_digest(existing)["tree_sha256"] != prior["tree_sha256"]
+                    ):
+                        parser.error(f"refusing to replace an unverified tree: {existing}")
+                    pending.append(job)
+                else:
+                    counts[prior["status"]] += 1
+                continue
             if (
                 prior.get("installer_sha256") == job["installer_sha256"]
                 and prior.get("root") == job["root"]

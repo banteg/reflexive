@@ -149,3 +149,70 @@ def test_archive_reference_requires_a_distinct_build_hash_and_matching_metadata(
     manifest.write_text(json.dumps({"shared_records": [row]}))
     refs = rebuild.archive_references(manifest)
     assert bool(refs) == (mismatch is None)
+
+
+def test_retry_incomplete_selects_unsupported_and_old_launcher_only_receipts(
+    tmp_path, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    source, dest = tmp_path / "src", tmp_path / "ready"
+    source.mkdir()
+    dest.mkdir()
+    journal = tmp_path / "runs.jsonl"
+    jobs = [
+        {"file_name": name + "Setup.exe", "root": name, "installer_sha256": "a" * 64}
+        for name in ("Old", "Missing", "Chooser", "Failed")
+    ]
+    direct = {"strategy": "direct", "sha256": rebuild.integrated.RECHARGE_LAUNCHER}
+    rows = [
+        dict(jobs[0], status="published", outputs=[dict(direct, sha256="b" * 64)]),
+        dict(
+            jobs[1],
+            status="unsupported",
+            extracted={"status": "published", "root": "raw"},
+        ),
+        dict(jobs[2], status="published", outputs=[direct], tree_sha256="f" * 64),
+        dict(jobs[3], status="failed", error="earlier failure"),
+    ]
+    journal.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    called = []
+
+    def recover(job, *args):
+        called.append(job["root"])
+        return dict(
+            job, status="published", outputs=[dict(direct, strategy="integrated")]
+        )
+
+    monkeypatch.setattr(rebuild.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        rebuild.sys,
+        "argv",
+        [
+            "rebuild",
+            str(source),
+            str(dest),
+            "--journal",
+            str(journal),
+            "--workers",
+            "1",
+            "--retry-incomplete",
+        ],
+    )
+    monkeypatch.setattr(rebuild, "load_jobs", lambda *_: iter(jobs))
+    monkeypatch.setattr(rebuild, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(rebuild, "rebuild_one", recover)
+    (dest / "Chooser").mkdir()
+    with pytest.raises(SystemExit):
+        rebuild.main()
+    assert not called
+    (dest / "Chooser").rmdir()
+    assert rebuild.main() == 1  # The unrelated failed installer is still reported.
+    assert called == ["Missing", "Chooser"]
+    latest = rebuild.previous_results(journal, repair=False)
+    assert latest["OldSetup.exe"] == rows[0]
+    assert latest["FailedSetup.exe"] == rows[3]
+    assert latest["MissingSetup.exe"]["extracted"] == rows[1]["extracted"]
+    assert latest["ChooserSetup.exe"]["outputs"][0]["strategy"] == "integrated"
+    assert rebuild.main() == 1
+    assert called == ["Missing", "Chooser"]
