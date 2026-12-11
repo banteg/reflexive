@@ -607,7 +607,7 @@ def extract_and_optionally_unwrap(
 
     if keep_extracted:
         extracted_tree = extract_installer(installer_path, extracted_output_root, force=force)
-        unwrap_result = unwrap_extracted_tree(extracted_tree, final_unwrapped_root, force=force)
+        unwrap_result = unwrap_extracted_tree(extracted_tree, final_unwrapped_root, force=force, bundle=True)
     else:
         temp_parent = final_unwrapped_root.parent
         temp_parent.mkdir(parents=True, exist_ok=True)
@@ -616,7 +616,7 @@ def extract_and_optionally_unwrap(
         try:
             temp_extract_root = temp_dir / installer_path.stem
             extracted_tree = extract_installer(installer_path, temp_extract_root, force=True)
-            unwrap_result = unwrap_extracted_tree(extracted_tree, final_unwrapped_root, force=force)
+            unwrap_result = unwrap_extracted_tree(extracted_tree, final_unwrapped_root, force=force, bundle=True)
         finally:
             cleanup_temp_dir(temp_dir)
 

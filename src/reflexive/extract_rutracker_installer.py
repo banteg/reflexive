@@ -108,6 +108,25 @@ def canonical_title(
     return archive_titles.get(normalized, humanize_stem(stem))
 
 
+def installer_directory(
+    installer_path: Path, archive_titles: dict[str, str], metadata_titles: dict[str, str]
+) -> str:
+    """Keep display names separate from portable, per-build directory names."""
+    title = canonical_title(installer_path, archive_titles, metadata_titles)
+    key = normalize_title(installer_path.name)
+    # Four pairs in the inventory share a display name. Keep the unqualified
+    # name for the matching setup and use the variant's own stem for the other.
+    if normalize_title(title) != key and any(
+        other != key and name.casefold() == title.casefold() for other, name in metadata_titles.items()
+    ):
+        title = canonical_title(installer_path, {})
+    title = re.sub(r"\s*:\s*", " - ", title)
+    title = re.sub(r'[<>"/\\|?*\x00-\x1f]', "-", title).strip().rstrip(". -")
+    if not title or re.fullmatch(r"(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?", title):
+        raise ValueError(f"invalid output directory for {installer_path.name}")
+    return title
+
+
 def parse_outer_entries(installer_path: Path) -> tuple[bytes, list[OuterEntry]]:
     data = installer_path.read_bytes()
     if len(data) < 12:
@@ -292,6 +311,9 @@ def extract_and_optionally_unwrap(
                 if not unwrap_result.ok_roots:
                     return SKIPPED_EXISTING
                 return UNWRAPPED_REUSED_EXTRACTED
+            if not keep_extracted and final_unwrapped_root is not None and final_unwrapped_root.is_dir():
+                print(f"Skipping existing unwrapped root: {final_unwrapped_root}")
+                return SKIPPED_EXISTING
         elif extracted_output_root.exists():
             print(f"Skipping existing extracted root: {extracted_output_root}")
             return SKIPPED_EXISTING
@@ -317,13 +339,15 @@ def extract_and_optionally_unwrap(
             archive_titles=archive_titles,
             metadata_titles=metadata_titles,
         )
-        unwrap_result = unwrap_extracted_tree(extracted_tree, final_unwrapped_root, force=force)
+        unwrap_result = unwrap_extracted_tree(
+            extracted_tree, final_unwrapped_root, force=force, skip_existing=skip_existing
+        )
         status = UNWRAPPED_FRESH
     else:
         temp_parent = final_unwrapped_root.parent
         temp_parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=f".{safe_temp_prefix(title)}.unwrap.", dir=temp_parent) as temp_dir_str:
-            temp_extract_root = Path(temp_dir_str) / title
+            temp_extract_root = Path(temp_dir_str) / installer_directory(installer_path, archive_titles, metadata_titles)
             extracted_tree = extract_installer(
                 installer_path,
                 temp_extract_root,
@@ -331,7 +355,9 @@ def extract_and_optionally_unwrap(
                 archive_titles=archive_titles,
                 metadata_titles=metadata_titles,
             )
-            unwrap_result = unwrap_extracted_tree(extracted_tree, final_unwrapped_root, force=force)
+            unwrap_result = unwrap_extracted_tree(
+                extracted_tree, final_unwrapped_root, force=force, skip_existing=skip_existing
+            )
         status = UNWRAPPED_FRESH
 
     print(f"Unwrapped root: {final_unwrapped_root}")
@@ -376,6 +402,9 @@ def extract_all_installers(
     installers_root = installers_root.resolve()
     output_root = output_root.resolve()
     installers = collect_batch_installers(installers_root)
+    directories = [installer_directory(p, archive_titles, metadata_titles) for p in installers]
+    if len({name.casefold() for name in directories}) != len(directories):
+        raise ValueError("multiple installers would write the same game directory")
     output_root.mkdir(parents=True, exist_ok=True)
 
     print(f"Source directory: {installers_root}")
@@ -391,11 +420,11 @@ def extract_all_installers(
         UNWRAPPED_REUSED_EXTRACTED: 0,
     }
 
-    for installer_path in installers:
+    for installer_path, directory in zip(installers, directories, strict=True):
         title = canonical_title(installer_path, archive_titles, metadata_titles)
-        destination = output_root / title
+        destination = output_root / directory
         print(f"\n[{installer_path.stem}] {title}")
-        unwrap_destination = None if unwrapped_root is None else unwrapped_root / title
+        unwrap_destination = None if unwrapped_root is None else unwrapped_root / directory
         status = extract_and_optionally_unwrap(
             installer_path,
             destination,
@@ -524,13 +553,12 @@ def main() -> int:
             installer_path = args.input_path.resolve()
             if installer_path.is_dir():
                 raise ValueError(f"expected a setup EXE, got directory: {installer_path}")
+            directory = installer_directory(installer_path, archive_titles, metadata_titles)
             if args.output_root is None:
-                title = canonical_title(installer_path, archive_titles, metadata_titles)
-                output_root = (source_extracted_root("rutracker") / title).resolve()
+                output_root = (source_extracted_root("rutracker") / directory).resolve()
             else:
                 output_root = args.output_root.resolve()
-            title = canonical_title(installer_path, archive_titles, metadata_titles)
-            unwrap_destination = (args.unwrapped_root.resolve() / title) if args.unwrap else None
+            unwrap_destination = (args.unwrapped_root.resolve() / directory) if args.unwrap else None
             extract_and_optionally_unwrap(
                 installer_path,
                 output_root,
